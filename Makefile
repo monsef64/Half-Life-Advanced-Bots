@@ -1,4 +1,4 @@
-# HLAB - Half-Life Advanced Bots (Metamod plugin for HLDS Linux, build 10211)
+# HLAB - Half-Life Advanced Bots (Metamod plugin for HLDS Linux, pre-Anniversary builds 4554+)
 #
 # Default build: 32-bit shared object with the system g++ (needs a
 # 32-bit toolchain: `apt install g++-multilib` on Debian/Ubuntu).

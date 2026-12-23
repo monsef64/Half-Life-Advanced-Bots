@@ -22,6 +22,7 @@
 // The engine may call GetEntityAPI2 before or after
 // GiveFnptrsToDll, so original-DLL loading/forwarding is lazy and
 // idempotent in both entry points.
+#define _GNU_SOURCE 1 // for dladdr() in <dlfcn.h>
 #include "engine_bot.h"
 
 #include <dlfcn.h>
@@ -99,6 +100,7 @@ DLL_FUNCTIONS g_origFuncs;
 void *g_origHandle = NULL;
 GIVEFNPTRS_FN g_origGiveFnptrs = NULL;
 GETENTITYAPI2_FN g_origGetEntityAPI2 = NULL;
+GETNEWDLLFUNCTIONS_FN g_origGetNewDllFunctions = NULL;
 bool g_origForwarded = false;
 bool g_attached = false;
 char g_origPath[512] = "";
@@ -182,6 +184,7 @@ bool TryLoadOriginal(const char *path)
 	g_origHandle = handle;
 	g_origGiveFnptrs = giveFnptrs;
 	g_origGetEntityAPI2 = (GETENTITYAPI2_FN)dlsym(handle, "GetEntityAPI2");
+	g_origGetNewDllFunctions = (GETNEWDLLFUNCTIONS_FN)dlsym(handle, "GetNewDLLFunctions");
 	snprintf(g_origPath, sizeof(g_origPath), "%s", path);
 	return true;
 }
@@ -199,11 +202,51 @@ void LoadOriginalDll()
 
 	if (!loaded && g_engfuncs.pfnGetGameDir) {
 		char gameDir[256] = "";
-		g_engfuncs.pfnGetGameDir(gameDir); // SDK signature: single arg
+		// Pass (buf, maxlength): correct for the newer 2-arg engine
+		// signature and harmless for the old 1-arg one (x86 cdecl).
+		typedef void (*PFN_GetGameDir2)(char *, int);
+		((PFN_GetGameDir2)g_engfuncs.pfnGetGameDir)(gameDir, (int)sizeof(gameDir));
 		if (gameDir[0]) {
 			char path[512];
 			snprintf(path, sizeof(path), "%s/dlls/hl_i386.orig.so", gameDir);
 			loaded = TryLoadOriginal(path);
+		}
+	}
+	if (!loaded) {
+		// CWD-independent candidates derived from the shim library
+		// path itself ("<root>/<gamedir>/dlls/hl_i386.so"): the
+		// sibling hl_i386.orig.so (drop-in mode) and <root>/valve/dlls/*.
+		// These matter when HLDS was launched from a different working
+		// directory (systemd unit, desktop shortcut, ...).
+		Dl_info info;
+		if (dladdr((void *)&GiveFnptrsToDll, &info) && info.dli_fname && info.dli_fname[0]) {
+			const char *fname = info.dli_fname;
+			const char *slash = strrchr(fname, '/');
+			if (slash) {
+				char path[512];
+				size_t dirLen = (size_t)(slash - fname); // ".../<gamedir>/dlls"
+				snprintf(path, sizeof(path), "%.*s/hl_i386.orig.so", (int)dirLen, fname);
+				loaded = TryLoadOriginal(path);
+				if (!loaded) {
+					// Walk back two components ("dlls", "<gamedir>") to the HLDS root.
+					size_t i = dirLen;
+					int comps = 0;
+					while (i > 0 && comps < 2) {
+						i--;
+						if (fname[i] == '/') comps++;
+					}
+					if (i > 0) {
+						char root[512];
+						snprintf(root, sizeof(root), "%.*s", (int)i, fname);
+						snprintf(path, sizeof(path), "%s/valve/dlls/hl_i386.orig.so", root);
+						loaded = TryLoadOriginal(path);
+						if (!loaded) {
+							snprintf(path, sizeof(path), "%s/valve/dlls/hl_i386.so", root);
+							loaded = TryLoadOriginal(path);
+						}
+					}
+				}
+			}
 		}
 	}
 	if (!loaded)
@@ -293,4 +336,27 @@ C_DLLEXPORT int GetEntityAPI2(DLL_FUNCTIONS *pFunctionTable, int *interfaceVersi
 	pFunctionTable->pfnPlayerPreThink = shim_PlayerPreThink;
 	pFunctionTable->pfnStartFrame = shim_StartFrame;
 	return TRUE;
+}
+
+// Forwarded verbatim to the original game DLL (engines that ask for
+// the "new" table, e.g. for pfnOnFreeEntPrivateData, get Valve's own
+// entry; we have no hooks in that table).
+C_DLLEXPORT int GetNewDLLFunctions(NEW_DLL_FUNCTIONS *pNewFunctionTable, int *interfaceVersion)
+{
+	if (!pNewFunctionTable || !interfaceVersion) {
+		Log("GetNewDLLFunctions called with null argument(s)");
+		return FALSE;
+	} else if (*interfaceVersion != INTERFACE_VERSION) {
+		*interfaceVersion = INTERFACE_VERSION;
+		Log("GetNewDLLFunctions version mismatch; requested=%d ours=%d",
+			*interfaceVersion, INTERFACE_VERSION);
+		return FALSE;
+	}
+	LoadOriginalDll();
+	ForwardGiveFnptrs();
+	if (!g_origGetNewDllFunctions) {
+		Log("warning: original game DLL has no GetNewDLLFunctions export.");
+		return FALSE;
+	}
+	return g_origGetNewDllFunctions(pNewFunctionTable, interfaceVersion);
 }

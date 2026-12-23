@@ -252,7 +252,14 @@ void ResolveGameDir()
 {
 	if (g_state.gameDir[0]) return;
 	if (g_engfuncs.pfnGetGameDir) {
-		g_engfuncs.pfnGetGameDir(g_state.gameDir);
+		// The vendored SDK header carries the old 1-arg form, but
+		// Anniversary-era engines take (char*, int maxlength).
+		// Passing both args is safe on x86 cdecl either way: a
+		// 1-arg callee ignores the extra stack slot and the caller
+		// still cleans up.  (Calling a 2-arg callee with one arg
+		// would hand it garbage as the buffer length.)
+		typedef void (*PFN_GetGameDir2)(char *, int);
+		((PFN_GetGameDir2)g_engfuncs.pfnGetGameDir)(g_state.gameDir, (int)sizeof(g_state.gameDir));
 	}
 	if (!g_state.gameDir[0])
 		strncpy(g_state.gameDir, "valve", sizeof(g_state.gameDir) - 1);

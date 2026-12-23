@@ -6,7 +6,7 @@ How the plugin is put together, and why. For user-facing docs see
 ## Overview
 
 ```
- HLDS (build 10211, i386)
+ HLDS (builds 4554+, i386)
  └─ Metamod
      └─ HLAB plugin (hlab_i386.so)
          ├─ meta_api.cpp    Metamod ABI: Meta_Query/Attach/Detach
@@ -51,7 +51,7 @@ Server-level work (quota, noise scan, cvar reads) runs in
 
 ## Why a Metamod plugin (not a game-DLL mod)?
 
-- Works on the *stock* HLDS 10211 server with any `valve` game DLL;
+- Works on the *stock* HLDS servers (build 4554+) with any `valve` game DLL;
   server owners keep their existing setup (Metamod/AMXX).
 - `pfnCreateFakeClient` + `pfnRunPlayerMove` are the proven GoldSrc
   bot API (PodBot/YaPB lineage).

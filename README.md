@@ -7,7 +7,7 @@ traces, so routes are as accurate as the brushwork allows. Bot
 intelligence (reaction time, aim, movement skill, tactics) is fully
 controlled from server settings and can be changed live.
 
-Target: **HLDS Linux, Protocol 48, exe 1.1.2.2, build 10211 (Oct 8 2024)**
+Target: **HLDS Linux, Protocol 48 — pre-Anniversary builds (4554+) are the primary target; verified in CI on 8684 and 10211**
 — the current Steam Linux dedicated server. HLAB is a **Metamod plugin**
 (`hlab_i386.so`, 32-bit), the same way PodBot/YaPB plug into GoldSrc
 servers, so it runs alongside your existing Metamod/AMXX setup and does
@@ -79,7 +79,7 @@ $ meta list
 
 | Component | Detail |
 |---|---|
-| Half-Life Dedicated Server | Linux build **10211** (Protocol 48), e.g. via SteamCMD app 90 |
+| Half-Life Dedicated Server | Linux, Protocol 48 — **pre-Anniversary builds (4554+)**, via SteamCMD app 90 or the hlds-run archive |
 | Metamod | [metamod-hl1](https://github.com/alliedmodders/metamod-hl1) (or metamod-p) for the plugin build — **or none at all**: the standalone mod variant below needs only a stock HLDS tree |
 | Game | `valve` (Half-Life Deathmatch) is the primary target; the plugin loads on other GoldSrc mods but bot weapon knowledge is HLDM's arsenal |
 
@@ -254,7 +254,7 @@ are weapon-specific (see *Features*).
 
 ## Build from source
 
-You need a **32-bit** C++ toolchain (HLDS 10211 Linux is i386):
+You need a **32-bit** C++ toolchain (HLDS Linux is i386):
 
 ```bash
 # Debian/Ubuntu

@@ -89,3 +89,65 @@ jobs:
         with:
           files: dist/*.zip
           generate_release_notes: true
+
+  # End-to-end smoke test: install the standalone mod into real
+  # HLDS builds (8684 = last pre-Anniversary generation, 10211 =
+  # current) and verify the server boots, the shim wraps the
+  # original game DLL, and the navgraph builds.
+  smoke:
+    name: smoke HLDS ${{ matrix.build }} (standalone)
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ['8684', '10211']
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hlab-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Install 32-bit runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libc6-i386 lib32gcc-s1 unzip
+
+      - name: Download HLDS ${{ matrix.build }}
+        run: |
+          mkdir -p hlds-work
+          curl -fL -o hlds.tar.gz "https://github.com/hlds-run/hlds-builds/releases/download/${{ matrix.build }}/hlds-${{ matrix.build }}-linux.tar.gz"
+          tar -xzf hlds.tar.gz -C hlds-work
+          HLDS_REL=$(dirname "$(find hlds-work -maxdepth 3 -name hlds_run -type f | head -n1)")
+          if [ -z "$HLDS_REL" ] || [ ! -x "$GITHUB_WORKSPACE/$HLDS_REL/hlds_run" ]; then
+            echo "ERROR: hlds_run not found in tarball; contents were:"
+            find hlds-work -maxdepth 3 | sort | head -60
+            exit 1
+          fi
+          echo "HLDS_DIR=$GITHUB_WORKSPACE/$HLDS_REL" >> "$GITHUB_ENV"
+          echo "HLDS root: $GITHUB_WORKSPACE/$HLDS_REL"
+          ls -la "$HLDS_REL"
+
+      - name: Install standalone mod into HLDS
+        run: |
+          unzip -q artifacts/hlab-standalone-*.zip -d "$HLDS_DIR"
+          find "$HLDS_DIR/hlab" -type f | sort
+
+      - name: Run server and verify console output
+        run: |
+          cd "$HLDS_DIR"
+          setsid stdbuf -oL -eL ./hlds_run -game hlab +map crossfire +maxplayers 8 -port 27015 </dev/null >console.log 2>&1 &
+          SRVPID=$!
+          sleep 70
+          kill -TERM -"$SRVPID" 2>/dev/null || true
+          sleep 2
+          pkill -9 -x hlds 2>/dev/null || true
+          echo "===== HLDS ${{ matrix.build }} console.log ====="
+          cat console.log
+          echo "===== checks ====="
+          grep -q "standalone shim wrapping original game DLL" console.log
+          grep -q "HL Advanced Bots loaded" console.log
+          grep -qE "navgraph (built|loaded|building)" console.log
+          echo "SMOKE OK for HLDS build ${{ matrix.build }}"
