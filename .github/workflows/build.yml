@@ -131,6 +131,9 @@ jobs:
           fi
           HLDS_REL=$(dirname "$CANDIDATE")
           chmod +x "$CANDIDATE" || true
+          # The hlds-run tarballs ship hlds_linux without the execute
+          # bit (hlds_run then loops forever on "Permission denied").
+          find "$GITHUB_WORKSPACE/$HLDS_REL" -maxdepth 2 -type f -name 'hlds*' -exec chmod +x {} + 2>/dev/null || true
           echo "HLDS_DIR=$GITHUB_WORKSPACE/$HLDS_REL" >> "$GITHUB_ENV"
           echo "HLDS root: $GITHUB_WORKSPACE/$HLDS_REL"
           ls -la "$HLDS_REL"
