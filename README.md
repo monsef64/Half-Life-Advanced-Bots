@@ -350,6 +350,21 @@ small interfaces (`INavTracer`, `IBotWorld`), which is what lets the
 test suite drive the full brain against synthetic worlds on any
 machine. `hlab_debug 1` gives verbose server logging while developing.
 
+## Releasing
+
+Tag a version and GitHub Actions (`.github/workflows/build.yml`)
+builds both variants with Zig, runs the test suite, sanity-checks
+the binaries (ELF32 i386 + exports), and attaches
+`hlab-metamod-<tag>.zip` / `hlab-standalone-<tag>.zip` to a GitHub
+Release:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+Non-tag pushes also build; the zips are then available as artifacts
+on the workflow run page.
+
 ## Licence
 
 MIT — see `LICENSE`. Vendored HL SDK headers under `third_party/` keep

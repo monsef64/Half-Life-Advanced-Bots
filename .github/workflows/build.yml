@@ -1,0 +1,91 @@
+name: build
+
+# Builds both HLAB variants (Metamod plugin + standalone shim) as
+# 32-bit x86-linux binaries with Zig, runs the native test suite,
+# packages release zips, and - on v* tags - publishes a GitHub
+# Release with those zips attached.
+#
+# Release flow:  git tag v1.0.0 && git push origin v1.0.0
+# Non-tag runs still build and upload the zips as run artifacts.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (32-bit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed by the release step on tags
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Run native tests
+        run: make test
+
+      - name: Build Metamod plugin + standalone shim
+        run: make CXX="zig c++ -target x86-linux-gnu" M32=
+
+      - name: Sanity-check binaries (ELF32 i386 + expected exports)
+        run: |
+          for so in packaging/addons/hlab/hlab_i386.so packaging/standalone/hlab/dlls/hl_i386.so; do
+            echo "== $so"
+            readelf -h "$so" | grep -E 'Class|Machine'
+            readelf -h "$so" | grep -q 'ELF32'
+            readelf -h "$so" | grep -q 'Intel 80386'
+            readelf --dyn-syms --wide "$so" | grep -q ' GiveFnptrsToDll'
+          done
+          readelf --dyn-syms --wide packaging/addons/hlab/hlab_i386.so | grep -q ' Meta_Init'
+          readelf --dyn-syms --wide packaging/standalone/hlab/dlls/hl_i386.so | grep -q ' GetEntityAPI2'
+          echo "binary checks OK"
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            V="$GITHUB_REF_NAME"
+          else
+            V="dev-${GITHUB_SHA::7}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Version: $V"
+
+      - name: Package release zips
+        run: |
+          V="${{ steps.ver.outputs.version }}"
+          mkdir -p dist staging/metamod/addons/hlab staging/standalone
+          # Metamod plugin: extract into <game>/ (e.g. valve/) -> addons/hlab/...
+          cp packaging/addons/hlab/hlab_i386.so \
+             packaging/addons/hlab/hlab.cfg \
+             packaging/addons/hlab/names.txt \
+             packaging/addons/hlab/chat.txt \
+             staging/metamod/addons/hlab/
+          (cd staging/metamod && zip -r "../../dist/hlab-metamod-$V.zip" addons)
+          # Standalone mod: extract into the HLDS root -> hlab/...
+          cp -r packaging/standalone/hlab staging/standalone/hlab
+          (cd staging/standalone && zip -r "../../dist/hlab-standalone-$V.zip" hlab)
+          ls -la dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlab-${{ steps.ver.outputs.version }}
+          path: dist/*.zip
+
+      - name: Publish GitHub Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
