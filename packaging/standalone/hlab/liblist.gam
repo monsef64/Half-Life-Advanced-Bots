@@ -1,0 +1,4 @@
+game "Half-Life Advanced Bots"
+gamedll "dlls/hl_i386.so"
+gamedll_linux "dlls/hl_i386.so"
+fallback_dir "valve"

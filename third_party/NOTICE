@@ -1,0 +1,29 @@
+Third-party code vendored in this repository
+=============================================
+
+third_party/hlsdk/
+-------------------
+Half-Life SDK headers (engine/eiface.h, engine/progdefs.h, engine/edict.h,
+engine/custom.h, engine/progs.h, common/const.h, common/cvardef.h,
+common/in_buttons.h, common/usercmd.h, common/entity_state.h,
+common/Sequence.h, common/crc.h, common/weaponinfo.h, common/pm_info.h,
+dlls/extdll.h, dlls/cdll_dll.h, dlls/vector.h, public/archtypes.h,
+public/steam/steamtypes.h).
+
+Copyright (c) 1996-2002, Valve LLC. All rights reserved.
+
+These headers are the Valve Half-Life SDK (SDK 2.3 lineage, as
+maintained in the public alliedmodders/hlsdk mirror); each file retains
+its original Valve copyright header and licence notice. They are used
+unmodified, to compile against the GoldSrc engine ABI
+(enginefuncs_t / DLL_FUNCTIONS / entvars_t layouts) for HLDS build 10211.
+
+The Metamod plugin ABI implemented in src/meta_abi.h, src/meta_api.cpp
+and src/dllapi.cpp follows the documented metamod-hl1 interface
+(version "5:13", https://github.com/alliedmodders/metamod-hl1). Struct
+layouts there are interface facts required for interoperability with
+Metamod; the plugin's own code is original work under the repo MIT
+licence.
+
+Everything else in this repository (src/, tests/, tools/, packaging/)
+is original code by the HLAB project contributors, MIT licensed.

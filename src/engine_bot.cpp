@@ -1,0 +1,1637 @@
+// engine_bot.cpp - HLDS-facing implementation of HLAB.
+//
+// Responsibilities:
+//  * fake-client lifecycle (names, models, tracking, kicking),
+//  * cvars + server console commands (the intelligence controls),
+//  * the engine tracer used by the nav builder and path smoothing,
+//  * per-frame sense snapshots for the brain (players, LOS cache,
+//    firing-noise events, pickups, damage attribution),
+//  * applying brain commands with RunPlayerMove,
+//  * bot quota management and chat flavour.
+#include "engine_bot.h"
+#include "botbrain.h"
+#include "navbuilder.h"
+
+#include <in_buttons.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+namespace hlab {
+
+namespace {
+
+// ------------------------------------------------------------- utilities
+Vec3 ToVec(const vec3_t v) { return Vec3(v[0], v[1], v[2]); }
+void ToArr(const Vec3 &v, float out[3]) { out[0] = v.x; out[1] = v.y; out[2] = v.z; }
+const char *Sz(int stringIndex)
+{
+	return g_engfuncs.pfnSzFromIndex ? g_engfuncs.pfnSzFromIndex(stringIndex) : "";
+}
+edict_t *ClientEnt(int index) { return g_engfuncs.pfnPEntityOfEntIndex(index); }
+int EntIndex(edict_t *ent) { return g_engfuncs.pfnIndexOfEdict(ent); }
+
+// HL_WEAPON_* ids from the game DLL (dlls/weapons.h): the bitmask in
+// pev->weapons uses these ids, not our internal Wid values.
+struct WidBit { int wid; int bit; };
+const WidBit kWidBits[] = {
+	{ WID_CROWBAR, 1 << 1 }, { WID_GLOCK, 1 << 2 }, { WID_MAGNUM, 1 << 3 },
+	{ WID_MP5, 1 << 4 },     { WID_CROSSBOW, 1 << 6 }, { WID_SHOTGUN, 1 << 7 },
+	{ WID_RPG, 1 << 8 },     { WID_GAUSS, 1 << 9 },  { WID_EGON, 1 << 10 },
+	{ WID_HORNETGUN, 1 << 11 }, { WID_HANDGRENADE, 1 << 12 },
+	{ WID_TRIPMINE, 1 << 13 }, { WID_SATCHEL, 1 << 14 },
+};
+
+int WeaponsMaskToWidMask(int gameMask)
+{
+	int mask = 0;
+	for (unsigned i = 0; i < sizeof(kWidBits) / sizeof(kWidBits[0]); i++)
+		if (gameMask & kWidBits[i].bit)
+			mask |= (1 << kWidBits[i].wid);
+	return mask;
+}
+
+// --------------------------------------------------------------- config
+struct Config {
+	bool enable;
+	int difficulty;
+	float skill;
+	int quota;
+	int minBots;
+	int maxBots;
+	bool autofill;
+	float joinDelay;
+	int reserve;
+	bool chat;
+	int debug;
+	bool navAutobuild;
+	bool autocfg;
+	Config()
+		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
+		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
+		  navAutobuild(true), autocfg(true) {}
+};
+
+struct CvarDef {
+	const char *name;
+	const char *def;
+};
+const CvarDef kCvarDefs[] = {
+	{ "hlab_enable", "1" },       { "hlab_difficulty", "2" }, { "hlab_skill", "0" },
+	{ "hlab_botquota", "-1" },    { "hlab_minbots", "0" },    { "hlab_maxbots", "10" },
+	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
+	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
+	{ "hlab_autocfg", "1" },
+};
+const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
+cvar_t g_cvarStorage[16];
+char g_cvarStrings[16][24];
+
+struct NameEntry { char name[32]; };
+enum ChatCategory { CH_SPAWN = 0, CH_KILL, CH_DEATH, CH_FIRST, CH_GREET, CH_COUNT };
+struct ChatEntry {
+	int category;
+	char text[96];
+};
+
+struct PickupEnt {
+	edict_t *ent;
+	Vec3 pos;
+	int kind;
+	int wid;
+	int ammoPool;
+	float value;
+	PickupEnt() : ent(NULL), kind(IP_WEAPON), wid(0), ammoPool(-1), value(0) {}
+};
+
+struct NoiseEvent {
+	Vec3 pos;
+	float time;
+	float loudness;
+	int source;
+	NoiseEvent() : time(-1000), loudness(0), source(-1) {}
+};
+
+struct BotRecord {
+	edict_t *ent;
+	int index;
+	char name[32];
+	Bot *brain;
+	float skillOverride;  // -1 = follow server settings
+	float appliedSkill;   // last skill pushed into the brain
+	float lastHealth;
+	bool wasAlive;
+	bool putInServer;
+	float joinedAt;
+	float lastThinkAt;
+	float nextPickupCheck;
+	float gainedAmmo[AP_COUNT];
+	float losNext[64];
+	bool losCache[64];
+	float lastDamageAt;
+	int lastDamager;
+	float lastKillSeen;
+	float lastChatAt;
+	BotRecord()
+		: ent(NULL), index(-1), brain(NULL), skillOverride(-1), appliedSkill(-999.0f),
+		  lastHealth(100), wasAlive(false), putInServer(false), joinedAt(0),
+		  lastThinkAt(0), nextPickupCheck(0), lastDamageAt(-1000), lastDamager(-1),
+		  lastKillSeen(-1000), lastChatAt(-100)
+	{
+		name[0] = 0;
+		memset(gainedAmmo, 0, sizeof(gainedAmmo));
+		memset(losNext, 0, sizeof(losNext));
+		memset(losCache, 0, sizeof(losCache));
+	}
+};
+
+struct EngineTracer;
+
+// Per-bot IBotWorld implementation (defined below EngineTracer).
+struct EngineBotWorld : IBotWorld {
+	edict_t *self;
+	NavGraph *graph;
+	EngineTracer *tracer;
+	EngineBotWorld(edict_t *s, NavGraph *g, EngineTracer *t) : self(s), graph(g), tracer(t) {}
+	bool FindPath(const Vec3 &from, const Vec3 &to, Vec<PathPoint> &out, float now);
+	int NearestNode(const Vec3 &pos, float maxDist) const;
+	int RandomFarNode(Rng &rng, const Vec3 &from, float minDist) const;
+	Vec3 NodePos(int node) const;
+	void BlockEdgeNear(const Vec3 &a, const Vec3 &b, float until);
+	bool LosClear(const Vec3 &a, const Vec3 &b) const;
+};
+
+struct EngineState {
+	bool cvarsRegistered;
+	bool cmdsRegistered;
+	bool assetsLoaded;
+	bool autocfgDone;
+	Config cfg;
+	char gameDir[256];
+	char addonDir[256];
+	char mapName[128];
+	int edictCount;
+	int maxClients;
+	NavGraph graph;
+	bool navReady;
+	bool mapActive;
+	float nextJoinAt;
+	float nextManagerAt;
+	float lastChatAt;
+	bool firstBloodDone;
+	Rng rng;
+	Vec<NameEntry> names;
+	Vec<ChatEntry> chatLines;
+	Vec<PickupEnt> pickups;
+	Vec<NoiseEvent> noises;
+	bool prevFiring[64];
+	EngineState()
+		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
+		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
+		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
+		  firstBloodDone(false)
+	{
+		gameDir[0] = 0;
+		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
+		addonDir[sizeof(addonDir) - 1] = 0;
+		mapName[0] = 0;
+		memset(prevFiring, 0, sizeof(prevFiring));
+	}
+};
+
+EngineState g_state;
+BotRecord *g_bots[64];
+
+float CvarFloat(const char *name, float fallback)
+{
+	if (!g_engfuncs.pfnCVarGetFloat && !g_engfuncs.pfnCVarGetPointer)
+		return fallback;
+	if (g_engfuncs.pfnCVarGetPointer) {
+		cvar_t *p = g_engfuncs.pfnCVarGetPointer(name);
+		if (p) return p->value;
+	}
+	// Unregistered cvars read back as 0 in GoldSrc; only trust the
+	// float getter once registration has happened.
+	return g_state.cvarsRegistered ? g_engfuncs.pfnCVarGetFloat(name) : fallback;
+}
+
+void ReadCvars()
+{
+	Config &c = g_state.cfg;
+	c.enable = CvarFloat("hlab_enable", 1.0f) != 0.0f;
+	c.difficulty = (int)CvarFloat("hlab_difficulty", 2.0f);
+	c.skill = CvarFloat("hlab_skill", 0.0f);
+	c.quota = (int)CvarFloat("hlab_botquota", -1.0f);
+	c.minBots = (int)CvarFloat("hlab_minbots", 0.0f);
+	c.maxBots = (int)CvarFloat("hlab_maxbots", 10.0f);
+	c.autofill = CvarFloat("hlab_autofill", 1.0f) != 0.0f;
+	c.joinDelay = CvarFloat("hlab_join_delay", 2.5f);
+	c.reserve = (int)CvarFloat("hlab_reserve", 2.0f);
+	c.chat = CvarFloat("hlab_chat", 1.0f) != 0.0f;
+	c.debug = (int)CvarFloat("hlab_debug", 0.0f);
+	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
+	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
+}
+
+float EffectiveSkill()
+{
+	if (g_state.cfg.skill > 0.01f)
+		return Clamp(g_state.cfg.skill, 0.0f, 100.0f);
+	return SkillForLevel((float)g_state.cfg.difficulty).skill;
+}
+
+// --------------------------------------------------------------- paths
+bool FileExistsPath(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) return false;
+	fclose(f);
+	return true;
+}
+
+void ResolveGameDir()
+{
+	if (g_state.gameDir[0]) return;
+	if (g_engfuncs.pfnGetGameDir) {
+		g_engfuncs.pfnGetGameDir(g_state.gameDir);
+	}
+	if (!g_state.gameDir[0])
+		strncpy(g_state.gameDir, "valve", sizeof(g_state.gameDir) - 1);
+}
+
+void ResolveAddonDir()
+{
+	char path[512];
+	// Standalone mod layout: assets live in the game dir root itself
+	// (hlab/names.txt when running -game hlab).
+	Format(path, (int)sizeof(path), "%s/names.txt", g_state.gameDir);
+	if (FileExistsPath(path)) {
+		StrCopy(g_state.addonDir, (int)sizeof(g_state.addonDir), g_state.gameDir);
+		return;
+	}
+	Format(path, (int)sizeof(path), "addons/hlab/names.txt");
+	if (FileExistsPath(path)) {
+		strncpy(g_state.addonDir, "addons/hlab", sizeof(g_state.addonDir) - 1);
+		return;
+	}
+	Format(path, (int)sizeof(path), "%s/addons/hlab/names.txt", g_state.gameDir);
+	if (FileExistsPath(path)) {
+		Format(g_state.addonDir, (int)sizeof(g_state.addonDir), "%s/addons/hlab", g_state.gameDir);
+		return;
+	}
+	strncpy(g_state.addonDir, "addons/hlab", sizeof(g_state.addonDir) - 1);
+}
+
+void AddonJoin(char *out, int size, const char *rel)
+{
+	Format(out, size, "%s/%s", g_state.addonDir, rel);
+}
+
+bool BspSignature(const char *mapName, unsigned int &outSize, unsigned int &outHash)
+{
+	char path[512];
+	const char *prefixes[4];
+	char bufDir[512];
+	Format(bufDir, (int)sizeof(bufDir), "%s/maps", g_state.gameDir);
+	prefixes[0] = bufDir;
+	prefixes[1] = "valve/maps"; // standalone mod: fallback_dir assets
+	prefixes[2] = "maps";
+	prefixes[3] = g_state.gameDir;
+	for (int i = 0; i < 4; i++) {
+		Format(path, (int)sizeof(path), "%s/%s.bsp", prefixes[i], mapName);
+		FILE *f = fopen(path, "rb");
+		if (!f) continue;
+		outSize = 0;
+		outHash = 2166136261u;
+		unsigned char block[65536];
+		size_t n;
+		while ((n = fread(block, 1, sizeof(block), f)) > 0) {
+			outHash = Fnv1a(block, (int)n, outHash);
+			outSize += (unsigned int)n;
+		}
+		fclose(f);
+		return outSize > 0;
+	}
+	outSize = 0;
+	outHash = 0;
+	return false;
+}
+
+// ------------------------------------------------------------ assets
+const char *const kBuiltinNames[] = {
+	"Gordon", "Barney", "Alyx", "Eli", "Kleiner", "Breen", "Grigori", "Odess",
+	"Vortigaunt", "Headcrab", "Zombie", "Soldier", "Mossman", "Otis", "Rosenberg",
+	"Walter", "Grunt", "Assassin", "Panthera", "Rogue", "Doc", "Sheckley", "Cross",
+	"Gina", "Colette", "Foster", "Simmons", "Striker", "Venom", "Nova", "Pixel",
+	"Fragger", "Warden", "Ghost", "Raven", "Havoc", "Viper", "Cobra", "Nomad",
+};
+const char *const kBuiltinChat[CH_COUNT][8] = {
+	{ "hi all", "hey, glhf", "ready to frag", "let's go", "hello everyone", "yo", "time to hunt", "" },
+	{ "gotcha", "nice try", "see ya", "boom", "haha got you", "owned", "better luck next time", "" },
+	{ "damn", "nice shot", "ow...", "you got me", "ouch", "wtf was that", "unlucky", "" },
+	{ "first frag!", "first blood!", "drew first blood", "", "", "", "", "" },
+	{ "hey everyone", "hi all, have fun", "hello!", "", "", "", "", "" },
+};
+
+void LoadNames()
+{
+	g_state.names.Free();
+	char path[512];
+	AddonJoin(path, (int)sizeof(path), "names.txt");
+	FILE *f = fopen(path, "rb");
+	if (!f) { // standalone layout fallback: <gamedir>/names.txt
+		Format(path, (int)sizeof(path), "%s/names.txt", g_state.gameDir);
+		f = fopen(path, "rb");
+	}
+	if (f) {
+		char line[128];
+		while (fgets(line, (int)sizeof(line), f)) {
+			// Trim CR/LF and leading space.
+			int len = StrLenN(line, (int)sizeof(line));
+			while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' '))
+				line[--len] = 0;
+			int start = 0;
+			while (line[start] == ' ' || line[start] == '\t') start++;
+			if (line[start] == '#' || line[start] == 0) continue;
+			NameEntry e;
+			StrCopy(e.name, (int)sizeof(e.name), line + start);
+			if (e.name[0]) g_state.names.Push(e);
+		}
+		fclose(f);
+	}
+	if (g_state.names.Empty()) {
+		for (unsigned i = 0; i < sizeof(kBuiltinNames) / sizeof(kBuiltinNames[0]); i++) {
+			NameEntry e;
+			StrCopy(e.name, (int)sizeof(e.name), kBuiltinNames[i]);
+			g_state.names.Push(e);
+		}
+	}
+}
+
+int ChatCategoryFromName(const char *s)
+{
+	if (StrEqualCI(s, "spawn")) return CH_SPAWN;
+	if (StrEqualCI(s, "kill")) return CH_KILL;
+	if (StrEqualCI(s, "death")) return CH_DEATH;
+	if (StrEqualCI(s, "first")) return CH_FIRST;
+	if (StrEqualCI(s, "greet")) return CH_GREET;
+	return -1;
+}
+
+void LoadChatBanks()
+{
+	g_state.chatLines.Free();
+	char path[512];
+	AddonJoin(path, (int)sizeof(path), "chat.txt");
+	FILE *f = fopen(path, "rb");
+	if (!f) { // standalone layout fallback: <gamedir>/chat.txt
+		Format(path, (int)sizeof(path), "%s/chat.txt", g_state.gameDir);
+		f = fopen(path, "rb");
+	}
+	if (f) {
+		char line[256];
+		while (fgets(line, (int)sizeof(line), f)) {
+			int len = StrLenN(line, (int)sizeof(line));
+			while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+				line[--len] = 0;
+			if (line[0] == '#' || line[0] == 0) continue;
+			char *bar = strchr(line, '|');
+			if (!bar) continue;
+			*bar = 0;
+			int cat = ChatCategoryFromName(line);
+			if (cat < 0) continue;
+			ChatEntry e;
+			e.category = cat;
+			StrCopy(e.text, (int)sizeof(e.text), bar + 1);
+			if (e.text[0]) g_state.chatLines.Push(e);
+		}
+		fclose(f);
+	}
+}
+
+const char *PickChatLine(int category, Rng &rng)
+{
+	int count = 0;
+	for (int i = 0; i < g_state.chatLines.Size(); i++)
+		if (g_state.chatLines[i].category == category) count++;
+	if (count > 0) {
+		int want = rng.RangeInt(0, count - 1);
+		for (int i = 0; i < g_state.chatLines.Size(); i++) {
+			if (g_state.chatLines[i].category != category) continue;
+			if (want-- == 0) return g_state.chatLines[i].text;
+		}
+	}
+	int builtin = 0;
+	while (builtin < 8 && kBuiltinChat[category][builtin][0]) builtin++;
+	if (builtin == 0) return NULL;
+	return kBuiltinChat[category][rng.RangeInt(0, builtin - 1)];
+}
+
+// ------------------------------------------------------------- tracer
+// Engine-backed INavTracer.  Coordinates are player-origin space
+// (pev->origin, i.e. 36u above the floor surface when standing), the
+// same space the brain's BotSense::pos uses.  Hull 1 is the engine's
+// human hull; traces ignore monsters so players never block probing.
+struct EngineTracer : INavTracer {
+	int PointContentsAt(float x, float y, float z) const
+	{
+		float p[3] = { x, y, z };
+		return g_engfuncs.pfnPointContents(p);
+	}
+	bool PointSolid(float x, float y, float z) const
+	{
+		return PointContentsAt(x, y, z) == CONTENTS_SOLID;
+	}
+
+	bool ProbeFloor(float x, float y, float zTop, float zBottom,
+		float &outFloorZ, float &outNormalZ, int &outContents) const
+	{
+		// Feet-level point trace (hull 0) avoids start-solid issues
+		// when probing below an upper floor slab: if the start point
+		// is inside brush we step down until open air, then trace.
+		float topFeet = zTop - 36.0f;
+		float botFeet = zBottom - 36.0f;
+		float a[3] = { x, y, topFeet };
+		float b[3] = { x, y, botFeet };
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
+		if (tr.fStartSolid) {
+			float z = topFeet;
+			bool escaped = false;
+			while (z > botFeet) {
+				z -= 6.0f;
+				if (PointContentsAt(x, y, z) != CONTENTS_SOLID) {
+					a[2] = z;
+					memset(&tr, 0, sizeof(tr));
+					g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
+					escaped = !tr.fStartSolid;
+					break;
+				}
+			}
+			if (!escaped) return false;
+		}
+		if (tr.flFraction >= 1.0f) return false;
+		float surfaceZ = tr.vecEndPos[2];
+		outFloorZ = surfaceZ + 36.0f; // origin-space floor
+		outNormalZ = tr.vecPlaneNormal[2];
+		outContents = PointContentsAt(x, y, surfaceZ - 2.0f);
+		return true;
+	}
+
+	bool HullFitsStanding(const Vec3 &pos) const
+	{
+		return HullFits(pos, 30.0f);
+	}
+	bool HullFitsCrouching(const Vec3 &pos) const
+	{
+		return HullFits(pos, 13.0f);
+	}
+	bool HullFits(const Vec3 &pos, float halfHeight) const
+	{
+		const float heights[3] = { -halfHeight, 0.0f, halfHeight };
+		for (int h = 0; h < 3; h++) {
+			float z = pos.z + heights[h];
+			if (PointSolid(pos.x, pos.y, z)) return false;
+			if (PointSolid(pos.x - 13.0f, pos.y - 13.0f, z)) return false;
+			if (PointSolid(pos.x + 13.0f, pos.y - 13.0f, z)) return false;
+			if (PointSolid(pos.x - 13.0f, pos.y + 13.0f, z)) return false;
+			if (PointSolid(pos.x + 13.0f, pos.y + 13.0f, z)) return false;
+		}
+		return true;
+	}
+
+	bool SegmentWalkable(const Vec3 &a, const Vec3 &b) const
+	{
+		float dist = Distance2D(a, b);
+		int steps = (int)ceilf(dist / 24.0f);
+		if (steps < 1) steps = 1;
+		float prevFloor = a.z;
+		bool first = true;
+		for (int i = 1; i <= steps; i++) {
+			float t = (float)i / (float)steps;
+			Vec3 expected = LerpVec(a, b, t);
+			float floorZ = 0, normalZ = 0;
+			int contents = 0;
+			if (!ProbeFloor(expected.x, expected.y, expected.z + 60.0f, expected.z - 90.0f,
+					floorZ, normalZ, contents))
+				return false;
+			if (fabsf(floorZ - expected.z) > 36.0f) return false;
+			if (!first && fabsf(floorZ - prevFloor) > 42.0f) return false;
+			Vec3 at(expected.x, expected.y, floorZ);
+			if (!HullFitsStanding(at) && !HullFitsCrouching(at)) return false;
+			prevFloor = floorZ;
+			first = false;
+		}
+		return true;
+	}
+
+	bool SegmentJumpable(const Vec3 &a, const Vec3 &b) const
+	{
+		float dist = Distance2D(a, b);
+		int steps = (int)ceilf(dist / 20.0f);
+		if (steps < 2) steps = 2;
+		const float kJumpRise = 42.0f; // HL jump apex above take-off (origin space)
+		for (int i = 1; i < steps; i++) {
+			float t = (float)i / (float)steps;
+			float x = Lerp(a.x, b.x, t);
+			float y = Lerp(a.y, b.y, t);
+			float z = Lerp(a.z, b.z, t) + 4.0f * t * (1.0f - t) * kJumpRise;
+			if (PointSolid(x, y, z)) return false;
+			if (PointSolid(x, y, z + 30.0f)) return false;
+			if (PointSolid(x, y, z - 32.0f)) return false;
+		}
+		return true;
+	}
+
+	bool SegmentFallClear(const Vec3 &a, const Vec3 &b) const
+	{
+		float s[3] = { a.x, a.y, a.z + 20.0f };
+		float e[3] = { b.x, b.y, b.z + 20.0f };
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceHull(s, e, TRUE, 1, NULL, &tr);
+		return tr.flFraction >= 0.999f;
+	}
+
+	bool PointInWater(const Vec3 &pos) const
+	{
+		return PointContentsAt(pos.x, pos.y, pos.z) == CONTENTS_WATER;
+	}
+};
+
+EngineTracer g_tracer;
+
+bool WalkSegmentCallback(void *ctx, const Vec3 &a, const Vec3 &b)
+{
+	return ((EngineTracer *)ctx)->SegmentWalkable(a, b);
+}
+
+bool EngineBotWorld::FindPath(const Vec3 &from, const Vec3 &to, Vec<PathPoint> &out, float now)
+{
+	out.Clear();
+	if (!graph || graph->Empty()) return false;
+	PathOptions opt;
+	if (!graph->FindPathBetween(from, to, out, opt, now, 400.0f))
+		return false;
+	graph->SmoothPath(out, WalkSegmentCallback, tracer);
+	return out.Size() >= 1;
+}
+
+int EngineBotWorld::NearestNode(const Vec3 &pos, float maxDist) const
+{
+	return graph ? graph->NearestNode(pos, maxDist) : -1;
+}
+
+int EngineBotWorld::RandomFarNode(Rng &rng, const Vec3 &from, float minDist) const
+{
+	return graph ? graph->RandomFarNode(rng, from, minDist) : -1;
+}
+
+Vec3 EngineBotWorld::NodePos(int node) const
+{
+	return (graph && node >= 0 && node < graph->NodeCount()) ? graph->Node(node).pos : Vec3(0, 0, 0);
+}
+
+void EngineBotWorld::BlockEdgeNear(const Vec3 &a, const Vec3 &b, float until)
+{
+	if (!graph) return;
+	int na = graph->NearestNode(a, 220.0f);
+	int nb = graph->NearestNode(b, 220.0f);
+	if (na >= 0 && nb >= 0 && na != nb)
+		graph->BlockEdge(na, nb, until);
+}
+
+bool EngineBotWorld::LosClear(const Vec3 &a, const Vec3 &b) const
+{
+	float s[3], e[3];
+	ToArr(a, s);
+	ToArr(b, e);
+	TraceResult tr;
+	memset(&tr, 0, sizeof(tr));
+	g_engfuncs.pfnTraceLine(s, e, TRUE, self, &tr);
+	return tr.flFraction >= 0.99f;
+}
+
+// ---------------------------------------------------------- client util
+bool GlobalIsClient(edict_t *ent, int index)
+{
+	if (!ent || ent->free) return false;
+	if (index < 1 || index > g_state.maxClients) return false;
+	const char *cn = Sz(ent->v.classname);
+	return StrEqual(cn, "player");
+}
+
+bool ClientAlive(entvars_t *pev)
+{
+	return pev->health > 0 && pev->deadflag == 0 && !(pev->flags & FL_SPECTATOR);
+}
+
+Vec3 EyePosOf(edict_t *ent)
+{
+	Vec3 origin = ToVec(ent->v.origin);
+	Vec3 ofs = ToVec(ent->v.view_ofs);
+	if (ofs.x == 0 && ofs.y == 0 && ofs.z == 0) ofs.z = 17.0f;
+	return origin + ofs;
+}
+
+void ClientName(edict_t *ent, char *buf, int size)
+{
+	buf[0] = 0;
+	if (!ent || !g_engfuncs.pfnGetInfoKeyBuffer) return;
+	char *info = g_engfuncs.pfnGetInfoKeyBuffer(ent);
+	const char *name = g_engfuncs.pfnInfoKeyValue(info, "name");
+	StrCopy(buf, size, name ? name : "");
+}
+
+void CopyNameFromClient(BotRecord &rec)
+{
+	char buf[64];
+	ClientName(rec.ent, buf, (int)sizeof(buf));
+	if (buf[0])
+		StrCopy(rec.name, (int)sizeof(rec.name), buf);
+}
+
+int CountClients(bool bots)
+{
+	int n = 0;
+	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i)) continue;
+		bool isBot = g_bots[i] != NULL;
+		if (isBot == bots) n++;
+	}
+	return n;
+}
+
+BotRecord *FindRecordByArg(const char *arg)
+{
+	if (!arg || !*arg) return NULL;
+	int numeric = atoi(arg);
+	if (numeric >= 1 && numeric < 64 && g_bots[numeric]) return g_bots[numeric];
+	// Exact index form "5" handled above; otherwise match by name.
+	for (int i = 1; i < 64; i++)
+		if (g_bots[i] && StrEqualCI(g_bots[i]->name, arg)) return g_bots[i];
+	return NULL;
+}
+
+// --------------------------------------------------------------- chat
+void MaybeSay(BotRecord &rec, int category, float chance)
+{
+	if (!g_state.cfg.chat || !rec.ent) return;
+	float now = gpGlobals->time;
+	if (now - g_state.lastChatAt < 1.4f) return;
+	if (now - rec.lastChatAt < 7.0f) return;
+	if (!g_state.rng.Chance(chance)) return;
+	const char *line = PickChatLine(category, g_state.rng);
+	if (!line || !*line) return;
+	char clean[96];
+	StrCopy(clean, (int)sizeof(clean), line);
+	for (int i = 0; clean[i]; i++)
+		if (clean[i] == '"' || clean[i] == '\n') clean[i] = '\'';
+	g_engfuncs.pfnClientCommand(rec.ent, "say \"%s\"", clean);
+	g_state.lastChatAt = now;
+	rec.lastChatAt = now;
+}
+
+// ----------------------------------------------------------- lifecycle
+void CleanupRecord(int index)
+{
+	if (index < 0 || index >= 64) return;
+	BotRecord *rec = g_bots[index];
+	if (rec) {
+		delete rec->brain;
+		delete rec;
+		g_bots[index] = NULL;
+	}
+}
+
+void KickRecord(BotRecord *rec)
+{
+	if (!rec) return;
+	char buf[160];
+	Format(buf, (int)sizeof(buf), "kick \"%s\"\n", rec->name);
+	g_engfuncs.pfnServerCommand(buf);
+}
+
+bool PickUnusedName(char *out, int size)
+{
+	int pool = g_state.names.Size();
+	if (pool == 0) {
+		Format(out, size, "Bot_%d", g_state.rng.RangeInt(100, 999));
+		return true;
+	}
+	int start = g_state.rng.RangeInt(0, pool - 1);
+	for (int tries = 0; tries < pool; tries++) {
+		const char *cand = g_state.names[(start + tries) % pool].name;
+		bool used = false;
+		for (int i = 1; i <= g_state.maxClients && i < 64 && !used; i++) {
+			edict_t *e = ClientEnt(i);
+			if (!GlobalIsClient(e, i)) continue;
+			char existing[64];
+			ClientName(e, existing, (int)sizeof(existing));
+			if (StrEqualCI(existing, cand)) used = true;
+		}
+		if (!used) {
+			StrCopy(out, size, cand);
+			return true;
+		}
+	}
+	Format(out, size, "Bot_%d", g_state.rng.RangeInt(100, 999));
+	return true;
+}
+
+bool AddBot(float skillOverride)
+{
+	if (!g_engfuncs.pfnCreateFakeClient) {
+		Log("CreateFakeClient is not available in this engine build.");
+		return false;
+	}
+	int present = CountClients(false) + CountClients(true);
+	if (present >= g_state.maxClients) {
+		LogDebug("AddBot: server is full (%d/%d).", present, g_state.maxClients);
+		return false;
+	}
+	char name[32];
+	PickUnusedName(name, (int)sizeof(name));
+	edict_t *ent = g_engfuncs.pfnCreateFakeClient(name);
+	if (!ent) {
+		Log("CreateFakeClient(\"%s\") failed (no free slot?).", name);
+		return false;
+	}
+	int index = EntIndex(ent);
+	if (index < 1 || index >= 64) return false;
+	CleanupRecord(index); // stale record for a recycled slot, if any
+	BotRecord *rec = new BotRecord();
+	rec->ent = ent;
+	rec->index = index;
+	StrCopy(rec->name, (int)sizeof(rec->name), name);
+	rec->skillOverride = skillOverride;
+	rec->joinedAt = gpGlobals ? gpGlobals->time : 0;
+	rec->brain = new Bot();
+	float skill = skillOverride >= 0.0f ? skillOverride : EffectiveSkill();
+	rec->brain->Init(index, name, skill, g_state.rng);
+	rec->appliedSkill = skill;
+	g_bots[index] = rec;
+	LogDebug("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
+		skillOverride >= 0.0f ? " [override]" : "");
+	return true;
+}
+
+void ApplyBotModel(BotRecord &rec)
+{
+	static const char *const kModels[] = { "gordon", "barney", "scientist", "hgrunt", "zombie" };
+	char valid[5][24];
+	int validCount = 0;
+	for (unsigned i = 0; i < sizeof(kModels) / sizeof(kModels[0]); i++) {
+		char path[512];
+		Format(path, (int)sizeof(path), "%s/models/player/%s/%s.mdl", g_state.gameDir, kModels[i], kModels[i]);
+		if (!FileExistsPath(path))
+			Format(path, (int)sizeof(path), "models/player/%s/%s.mdl", kModels[i], kModels[i]);
+		if (FileExistsPath(path)) {
+			StrCopy(valid[validCount], (int)sizeof(valid[validCount]), kModels[i]);
+			validCount++;
+		}
+	}
+	if (validCount == 0) return;
+	const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
+	char *info = g_engfuncs.pfnGetInfoKeyBuffer(rec.ent);
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
+	if (pfnOrigClientUserInfoChanged)
+		pfnOrigClientUserInfoChanged(rec.ent, info);
+}
+
+// ------------------------------------------------------------ nav load
+void AfterNavReady()
+{
+	// Pickup entities are (re)collected in BuildCurrentMapNav.
+}
+
+struct ScannedEnt {
+	edict_t *ent;
+	WorldEntInfo info;
+};
+
+void CollectPickupEnts();
+
+void BuildCurrentMapNav(bool forceRebuild)
+{
+	g_state.navReady = false;
+	const char *mapName = Sz(gpGlobals->mapname);
+	StrCopy(g_state.mapName, (int)sizeof(g_state.mapName), mapName);
+
+	unsigned int bspSize = 0, bspHash = 0;
+	bool haveSig = BspSignature(mapName, bspSize, bspHash);
+	if (!haveSig)
+		Log("warning: could not read maps/%s.bsp for a nav signature; nav cache will be rebuilt every map.", mapName);
+
+	char navPath[512];
+	{
+		char rel[256];
+		Format(rel, (int)sizeof(rel), "nav/%s.nav", mapName);
+		AddonJoin(navPath, (int)sizeof(navPath), rel);
+	}
+
+	if (!forceRebuild && haveSig && g_state.graph.Load(navPath, mapName, bspSize, bspHash)) {
+		g_state.navReady = true;
+		Log("navgraph loaded for %s: %d nodes, %d edges, %d interest points.",
+			mapName, g_state.graph.NodeCount(), g_state.graph.TotalEdgeCount(),
+			(int)g_state.graph.Interest().Size());
+	} else if (g_state.cfg.navAutobuild || forceRebuild) {
+		// Scan the live map entities.
+		Vec<ScannedEnt> scanned;
+		Vec3 boundsMins(1e9f, 1e9f, 1e9f), boundsMaxs(-1e9f, -1e9f, -1e9f);
+		bool haveWorldspawn = false;
+		for (int i = 1; i < g_state.edictCount; i++) {
+			edict_t *e = ClientEnt(i);
+			if (!e || e->free) continue;
+			const char *cn = Sz(e->v.classname);
+			if (!cn || !*cn || StrEqual(cn, "player")) continue;
+			ScannedEnt se;
+			se.ent = e;
+			StrCopy(se.info.classname, (int)sizeof(se.info.classname), cn);
+			se.info.origin = ToVec(e->v.origin);
+			Vec3 mins = ToVec(e->v.mins), maxs = ToVec(e->v.maxs);
+			se.info.mins = se.info.origin + mins;
+			se.info.maxs = se.info.origin + maxs;
+			scanned.Push(se);
+			if (StrEqual(cn, "worldspawn")) {
+				haveWorldspawn = true;
+				boundsMins = se.info.mins;
+				boundsMaxs = se.info.maxs;
+			}
+		}
+		if (!haveWorldspawn) {
+			for (int i = 0; i < scanned.Size(); i++) {
+				const Vec3 &o = scanned[i].info.origin;
+				if (o.x < boundsMins.x) boundsMins.x = o.x;
+				if (o.y < boundsMins.y) boundsMins.y = o.y;
+				if (o.z < boundsMins.z) boundsMins.z = o.z;
+				if (o.x > boundsMaxs.x) boundsMaxs.x = o.x;
+				if (o.y > boundsMaxs.y) boundsMaxs.y = o.y;
+				if (o.z > boundsMaxs.z) boundsMaxs.z = o.z;
+			}
+			boundsMins -= Vec3(512, 512, 256);
+			boundsMaxs += Vec3(512, 512, 512);
+		}
+		// Builder works in player-origin space; shift bounds down by
+		// the half-height so floors near the map floor are probed.
+		Vec3 buildMins(boundsMins.x - 128.0f, boundsMins.y - 128.0f, boundsMins.z - 400.0f);
+		Vec3 buildMaxs(boundsMaxs.x + 128.0f, boundsMaxs.y + 128.0f, boundsMaxs.z + 400.0f);
+
+		Vec<WorldEntInfo> worldEnts;
+		for (int i = 0; i < scanned.Size(); i++)
+			worldEnts.Push(scanned[i].info);
+
+		Log("building navgraph for %s (one-time; cached afterwards)...", mapName);
+		NavBuildParams params;
+		NavBuildStats stats;
+		bool ok = BuildNavGraph(g_tracer, worldEnts.Data(), worldEnts.Size(),
+			buildMins, buildMaxs, g_state.graph, params, stats);
+		g_state.graph.SetMapSignature(mapName, bspSize, bspHash);
+		if (ok) {
+			g_state.navReady = true;
+			Log("navgraph built: %d nodes (%d pruned as unreachable), %d walk / %d jump / %d fall / %d ladder edges, %d interest points, %d probes.",
+				stats.nodesKept, stats.pruned, stats.edgesWalk, stats.edgesJump,
+				stats.edgesFall, stats.edgesLadder, stats.interestPoints, stats.probes);
+			// Ensure the cache directory exists, then save.
+			char navDir[512];
+			AddonJoin(navDir, (int)sizeof(navDir), "nav");
+			mkdir(navDir, 0777);
+			if (g_state.graph.Save(navPath)) {
+				LogDebug("navgraph cached to %s", navPath);
+			} else {
+				Log("warning: could not write nav cache %s (check folder permissions).", navPath);
+			}
+		} else {
+			Log("error: navgraph build for %s produced no nodes (bounds %.0f..%.0f). Bots will steer directly without pathfinding.",
+				mapName, buildMins.z, buildMaxs.z);
+		}
+
+	} else if (!g_state.graph.Load(navPath, mapName, bspSize, bspHash)) {
+		Log("navgraph for %s not built (hlab_nav_autobuild 0). Run: hlab_nav_rebuild", mapName);
+	} else {
+		g_state.navReady = true;
+	}
+	// Collect live pickup entities (with edict pointers) for the sense
+	// builder on *every* path (cache hit included): taken-state
+	// detection needs the real ents.
+	CollectPickupEnts();
+	AfterNavReady();
+}
+
+// Scan the live map for weapon/ammo/item entities and remember them
+// (with edict pointers) so BuildSense can tell whether each pickup is
+// currently available.
+void CollectPickupEnts()
+{
+	g_state.pickups.Free();
+	for (int i = 1; i < g_state.edictCount; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!e || e->free) continue;
+		const char *cn = Sz(e->v.classname);
+		if (!cn || !*cn || StrEqual(cn, "player")) continue;
+		int wid, ammoPool;
+		float value;
+		int kind = ClassifyInterest(cn, wid, ammoPool, value);
+		if (kind < 0 || kind == IP_SPAWN || kind == IP_CAMP) continue;
+		PickupEnt pe;
+		pe.ent = e;
+		pe.pos = ToVec(e->v.origin);
+		pe.kind = kind;
+		pe.wid = wid;
+		pe.ammoPool = ammoPool;
+		pe.value = value;
+		g_state.pickups.Push(pe);
+	}
+}
+
+// --------------------------------------------------------------- sense
+bool PickupTaken(const PickupEnt &p)
+{
+	edict_t *e = p.ent;
+	if (!e || e->free) return true;
+	if (e->v.effects & EF_NODRAW) return true;
+	if (e->v.solid == SOLID_NOT) return true;
+	return false;
+}
+
+void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
+{
+	if (senseLike.now < rec.nextPickupCheck) return;
+	rec.nextPickupCheck = senseLike.now + 0.2f;
+	for (int i = 0; i < g_state.pickups.Size(); i++) {
+		const PickupEnt &p = g_state.pickups[i];
+		if (p.ammoPool < 0 || PickupTaken(p)) continue;
+		if (Distance2D(senseLike.pos, p.pos) > 60.0f) continue;
+		if (fabsf(senseLike.pos.z - p.pos.z) > 80.0f) continue;
+		rec.gainedAmmo[p.ammoPool] += DefaultAmmoGrant(p.ammoPool);
+	}
+}
+
+void BuildSense(BotRecord &rec, BotSense &sense)
+{
+	edict_t *ent = rec.ent;
+	entvars_t *pev = &ent->v;
+	sense.now = gpGlobals->time;
+	sense.frameDt = gpGlobals->frametime;
+	if (sense.frameDt < 0.001f) sense.frameDt = 0.001f;
+	if (sense.frameDt > 0.1f) sense.frameDt = 0.1f;
+	sense.pos = ToVec(pev->origin);
+	sense.velocity = ToVec(pev->velocity);
+	sense.eyePos = EyePosOf(ent);
+	sense.health = pev->health;
+	sense.armor = pev->armorvalue;
+	sense.alive = ClientAlive(pev);
+	sense.weaponsMask = WeaponsMaskToWidMask(pev->weapons);
+	sense.currentWeapon = WidFromViewModel(Sz(pev->viewmodel));
+	sense.onGround = (pev->flags & FL_ONGROUND) != 0;
+	sense.ducked = (pev->flags & FL_DUCKING) != 0;
+	sense.inWater = pev->waterlevel > 0;
+	sense.viewPitch = pev->v_angle[0];
+	sense.viewYaw = pev->v_angle[1];
+	sense.lastDamager = (sense.now - rec.lastDamageAt < 2.5f) ? rec.lastDamager : -1;
+	sense.lastDamageTime = rec.lastDamageAt;
+
+	// Damage attribution: health just dropped -> look for a firing
+	// enemy with LOS to us; that is who a human would blame.
+	// (Done before enemy fill so LOS traces are fresh.)
+
+	// Enemies (with staggered LOS checks per bot).
+	sense.enemyCount = 0;
+	float myEyeArr[3];
+	ToArr(sense.eyePos, myEyeArr);
+	for (int i = 1; i <= g_state.maxClients && i < 64 && sense.enemyCount < 16; i++) {
+		if (i == rec.index) continue;
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i)) continue;
+		EnemySense &es = sense.enemies[sense.enemyCount];
+		es = EnemySense();
+		es.index = i;
+		es.pos = ToVec(e->v.origin);
+		es.eyePos = EyePosOf(e);
+		es.velocity = ToVec(e->v.velocity);
+		es.alive = ClientAlive(&e->v);
+		es.health = e->v.health;
+		es.weapon = WidFromViewModel(Sz(e->v.viewmodel));
+		es.firing = es.alive && ((e->v.button & IN_ATTACK) != 0);
+		es.dist = Distance(sense.eyePos, es.eyePos);
+		// Staggered LOS: each enemy re-traced ~8x/s per bot.
+		if (!es.alive || es.dist > 4200.0f) {
+			es.visible = false;
+		} else {
+			if (sense.now >= rec.losNext[i]) {
+				float theirEye[3];
+				ToArr(es.eyePos, theirEye);
+				TraceResult tr;
+				memset(&tr, 0, sizeof(tr));
+				g_engfuncs.pfnTraceLine(myEyeArr, theirEye, TRUE, ent, &tr);
+				rec.losCache[i] = tr.flFraction >= 0.99f;
+				rec.losNext[i] = sense.now + 0.1f + (float)(i % 5) * 0.017f;
+			}
+			es.visible = rec.losCache[i];
+		}
+		sense.enemyCount++;
+	}
+
+	if (sense.health < rec.lastHealth - 2.0f && sense.alive) {
+		float bestDist = 1e18f;
+		int bestIdx = -1;
+		for (int i = 0; i < sense.enemyCount; i++) {
+			const EnemySense &es = sense.enemies[i];
+			if (!es.alive || !es.firing) continue;
+			if (!es.visible && es.dist > 700.0f) continue;
+			if (es.dist < bestDist) { bestDist = es.dist; bestIdx = es.index; }
+		}
+		if (bestIdx >= 0) {
+			rec.lastDamager = bestIdx;
+			rec.lastDamageAt = sense.now;
+			sense.lastDamager = bestIdx;
+			sense.lastDamageTime = sense.now;
+		}
+	}
+	if (sense.health >= 99.0f && rec.lastHealth < 99.0f) {
+		// Respawned: stale attribution would confuse the brain.
+		rec.lastDamager = -1;
+		rec.lastDamageAt = -1000.0f;
+		sense.lastDamager = -1;
+	}
+	rec.lastHealth = sense.health;
+
+	// Noises (fresh firing reports near us).
+	sense.noiseCount = 0;
+	for (int i = 0; i < g_state.noises.Size() && sense.noiseCount < 8; i++) {
+		const NoiseEvent &n = g_state.noises[i];
+		if (sense.now - n.time > 1.0f || n.source == rec.index) continue;
+		if (Distance(sense.pos, n.pos) > 2800.0f) continue;
+		NoiseSense &ns = sense.noises[sense.noiseCount++];
+		ns.pos = n.pos;
+		ns.time = n.time;
+		ns.loudness = n.loudness;
+		ns.sourceIndex = n.source;
+	}
+
+	// Pickups: real entities first, then static camp interest points.
+	PickupSense candidates[48];
+	int candCount = 0;
+	for (int i = 0; i < g_state.pickups.Size() && candCount < 48; i++) {
+		const PickupEnt &p = g_state.pickups[i];
+		if (PickupTaken(p)) continue;
+		float d = Distance(sense.pos, p.pos);
+		if (d > 3200.0f) continue;
+		PickupSense &ps = candidates[candCount++];
+		ps.pos = p.pos;
+		ps.kind = p.kind;
+		ps.wid = p.wid;
+		ps.ammoPool = p.ammoPool;
+		ps.value = p.value;
+		ps.dist = d;
+		ps.node = g_state.graph.NearestNode(p.pos, 320.0f);
+		ps.taken = false;
+	}
+	const Vec<InterestPoint> &interest = g_state.graph.Interest();
+	for (int i = 0; i < interest.Size() && candCount < 48; i++) {
+		if (interest[i].kind != IP_CAMP) continue;
+		PickupSense &ps = candidates[candCount++];
+		ps.pos = interest[i].pos;
+		ps.kind = IP_CAMP;
+		ps.wid = WID_NONE;
+		ps.ammoPool = -1;
+		ps.value = interest[i].value;
+		ps.dist = Distance(sense.pos, ps.pos);
+		ps.node = interest[i].node;
+		ps.taken = false;
+	}
+	// Insertion-select the nearest 24.
+	sense.pickupCount = 0;
+	for (int sel = 0; sel < candCount && sense.pickupCount < 24; sel++) {
+		int best = -1;
+		float bestDist = 1e18f;
+		for (int i = 0; i < candCount; i++) {
+			if (candidates[i].dist >= bestDist) continue;
+			bestDist = candidates[i].dist;
+			best = i;
+		}
+		if (best < 0) break;
+		sense.pickups[sense.pickupCount++] = candidates[best];
+		candidates[best].dist = 1e18f;
+	}
+
+	// Ammo learned from walking over pickups since last frame.
+	memcpy(sense.ammoGained, rec.gainedAmmo, sizeof(sense.ammoGained));
+	memset(rec.gainedAmmo, 0, sizeof(rec.gainedAmmo));
+}
+
+void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
+{
+	if (!rec.ent) return;
+	float now = gpGlobals->time;
+	if (cmd.weaponCmd[0]) {
+		g_engfuncs.pfnClientCommand(rec.ent, "%s", cmd.weaponCmd);
+	}
+	float fwd = Clamp(cmd.forwardMove, -1.0f, 1.0f) * 400.0f;
+	float side = Clamp(cmd.sideMove, -1.0f, 1.0f) * 400.0f;
+	float msec = (now - rec.lastThinkAt) * 1000.0f;
+	if (rec.lastThinkAt == 0 || msec < 5.0f) msec = 10.0f;
+	if (msec > 100.0f) msec = 100.0f;
+	rec.lastThinkAt = now;
+	float angles[3];
+	ToArr(cmd.viewAngles, angles);
+	g_engfuncs.pfnRunPlayerMove(rec.ent, angles, fwd, side, 0.0f,
+		cmd.buttons, cmd.impulse, (unsigned char)(int)msec);
+}
+
+// ------------------------------------------------------------- manager
+void ScanFiringForNoise()
+{
+	float now = gpGlobals->time;
+	// Prune stale noise occasionally.
+	if (g_state.noises.Size() > 48) {
+		Vec<NoiseEvent> fresh;
+		for (int i = 0; i < g_state.noises.Size(); i++)
+			if (now - g_state.noises[i].time < 1.5f)
+				fresh.Push(g_state.noises[i]);
+		g_state.noises.Free();
+		for (int i = 0; i < fresh.Size(); i++)
+			g_state.noises.Push(fresh[i]);
+	}
+	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i)) {
+			g_state.prevFiring[i] = false;
+			continue;
+		}
+		bool firing = ClientAlive(&e->v) && ((e->v.button & IN_ATTACK) != 0);
+		if (firing && !g_state.prevFiring[i]) {
+			int wid = WidFromViewModel(Sz(e->v.viewmodel));
+			float loud = 0.8f;
+			switch (wid) {
+			case WID_CROWBAR: loud = 0.25f; break;
+			case WID_SHOTGUN: case WID_RPG: case WID_GAUSS: loud = 1.0f; break;
+			case WID_MP5: loud = 0.9f; break;
+			case WID_EGON: loud = 0.5f; break;
+			case WID_GLOCK: loud = 0.7f; break;
+			default: break;
+			}
+			NoiseEvent ne;
+			ne.pos = ToVec(e->v.origin);
+			ne.time = now;
+			ne.loudness = loud;
+			ne.source = i;
+			g_state.noises.Push(ne);
+		}
+		g_state.prevFiring[i] = firing;
+	}
+}
+
+void ManagerTick(float now)
+{
+	ReadCvars();
+	const Config &cfg = g_state.cfg;
+
+	// Prune stale records / failed joins.
+	for (int i = 1; i < 64; i++) {
+		BotRecord *rec = g_bots[i];
+		if (!rec) continue;
+		if (!rec->ent || rec->ent->free) {
+			CleanupRecord(i);
+			continue;
+		}
+		if (!rec->putInServer && now - rec->joinedAt > 10.0f) {
+			Log("bot \"%s\" never entered the game; removing.", rec->name);
+			KickRecord(rec);
+			CleanupRecord(i);
+			continue;
+		}
+		// Push intelligence changes into live brains.
+		float want = rec->skillOverride >= 0.0f ? rec->skillOverride : EffectiveSkill();
+		if (rec->brain && fabsf(want - rec->appliedSkill) > 0.01f) {
+			rec->brain->SetServerSkill(want);
+			rec->appliedSkill = want;
+			LogDebug("bot \"%s\" skill -> %.0f", rec->name, want);
+		}
+	}
+
+	int bots = CountClients(true);
+	if (!cfg.enable) {
+		if (bots > 0) {
+			Log("hlab_enable 0: kicking %d bot(s).", bots);
+			for (int i = 1; i < 64; i++)
+				if (g_bots[i]) KickRecord(g_bots[i]);
+		}
+		return;
+	}
+	if (!g_state.mapActive) return;
+
+	int humans = CountClients(false);
+	int wantBots;
+	if (cfg.quota >= 0)
+		wantBots = cfg.quota - humans;
+	else if (cfg.autofill)
+		wantBots = cfg.maxBots;
+	else
+		wantBots = bots;
+	wantBots = ClampInt(wantBots, 0, cfg.maxBots);
+	if (wantBots < cfg.minBots) wantBots = cfg.minBots;
+	int slotCap = g_state.maxClients - cfg.reserve - humans;
+	if (wantBots > slotCap) wantBots = slotCap < 0 ? 0 : slotCap;
+
+	if (bots < wantBots) {
+		if (now >= g_state.nextJoinAt && (g_state.navReady || !cfg.navAutobuild)) {
+			if (AddBot(-1.0f))
+				g_state.nextJoinAt = now + cfg.joinDelay;
+			else
+				g_state.nextJoinAt = now + 2.0f;
+		}
+	} else if (bots > wantBots) {
+		// Kick the most recently joined bot.
+		BotRecord *victim = NULL;
+		for (int i = 1; i < 64; i++) {
+			BotRecord *rec = g_bots[i];
+			if (rec && (!victim || rec->joinedAt > victim->joinedAt)) victim = rec;
+		}
+		if (victim) {
+			Log("quota: kicking bot \"%s\" (%d bots > %d wanted).", victim->name, bots, wantBots);
+			KickRecord(victim);
+		}
+	}
+}
+
+// ------------------------------------------------------ server commands
+BotRecord *FindRecordForCommand()
+{
+	char arg[64];
+	arg[0] = 0;
+	if (g_engfuncs.pfnCmd_Argc() > 1)
+		StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+	return FindRecordByArg(arg);
+}
+
+void CmdAddBot()
+{
+	ReadCvars();
+	int count = 1;
+	float skill = -1.0f;
+	if (g_engfuncs.pfnCmd_Argc() > 1) {
+		count = atoi(g_engfuncs.pfnCmd_Argv(1));
+		if (count < 1) count = 1;
+		if (count > 16) count = 16;
+	}
+	if (g_engfuncs.pfnCmd_Argc() > 2)
+		skill = (float)atof(g_engfuncs.pfnCmd_Argv(2));
+	int added = 0;
+	for (int i = 0; i < count; i++)
+		if (AddBot(skill)) added++;
+	Log("hlab_add: added %d bot(s) (skill %s).", added,
+		skill >= 0.0f ? "override" : "from server settings");
+}
+
+void CmdKickBot()
+{
+	BotRecord *rec = FindRecordForCommand();
+	if (!rec) {
+		Log("hlab_kickbot: usage: hlab_kickbot <name|slot>");
+		return;
+	}
+	Log("kicking bot \"%s\".", rec->name);
+	KickRecord(rec);
+}
+
+void CmdKillBots()
+{
+	int n = 0;
+	for (int i = 1; i < 64; i++)
+		if (g_bots[i]) { KickRecord(g_bots[i]); n++; }
+	Log("hlab_killbots: kicked %d bot(s).", n);
+}
+
+void CmdStatus()
+{
+	ReadCvars();
+	const Config &cfg = g_state.cfg;
+	Log("---- HLAB status ----");
+	Log("enabled=%d difficulty=%d (%s) skill=%.0f quota=%d min=%d max=%d autofill=%d join_delay=%.1f reserve=%d chat=%d",
+		cfg.enable ? 1 : 0, cfg.difficulty, SkillLevelName(cfg.difficulty),
+		EffectiveSkill(), cfg.quota, cfg.minBots, cfg.maxBots, cfg.autofill ? 1 : 0,
+		cfg.joinDelay, cfg.reserve, cfg.chat ? 1 : 0);
+	Log("map=%s nav=%s bots=%d humans=%d",
+		g_state.mapName, g_state.navReady ? "ready" : "NOT READY",
+		CountClients(true), CountClients(false));
+	for (int i = 1; i < 64; i++) {
+		BotRecord *rec = g_bots[i];
+		if (!rec) continue;
+		Log("  bot slot %d \"%s\" skill=%.0f%s goal=%d target=%d",
+			i, rec->name, rec->brain ? rec->brain->EffectiveSkill() : 0.0f,
+			rec->skillOverride >= 0.0f ? " [override]" : "",
+			rec->brain ? rec->brain->Goal() : -1,
+			rec->brain ? rec->brain->TargetIndex() : -1);
+	}
+	Log("---------------------");
+}
+
+void CmdNavInfo()
+{
+	if (g_state.graph.Empty()) {
+		Log("hlab_nav_info: no navgraph loaded for map \"%s\".", g_state.mapName);
+		return;
+	}
+	Log("navgraph %s: %d nodes, %d edges, %d interest points (cache: %s, bsp %u bytes).",
+		g_state.mapName, g_state.graph.NodeCount(), g_state.graph.TotalEdgeCount(),
+		(int)g_state.graph.Interest().Size(),
+		g_state.graph.BspSize() ? "written" : "unsaved", g_state.graph.BspSize());
+}
+
+void CmdNavRebuild()
+{
+	Log("hlab_nav_rebuild: rebuilding navgraph for %s...", g_state.mapName[0] ? g_state.mapName : Sz(gpGlobals->mapname));
+	BuildCurrentMapNav(true);
+}
+
+void CmdSetSkill()
+{
+	if (g_engfuncs.pfnCmd_Argc() < 2) {
+		Log("usage: hlab_setskill <0-100>   (0 = follow hlab_difficulty)");
+		return;
+	}
+	float v = (float)atof(g_engfuncs.pfnCmd_Argv(1));
+	g_engfuncs.pfnCVarSetFloat("hlab_skill", v);
+	Log("hlab_skill set to %.0f (effective skill %.0f).", v, v > 0.01f ? v : SkillForLevel((float)CvarFloat("hlab_difficulty", 2.0f)).skill);
+}
+
+void CmdBotSkill()
+{
+	if (g_engfuncs.pfnCmd_Argc() < 3) {
+		Log("usage: hlab_botskill <name|slot> <0-100>");
+		return;
+	}
+	BotRecord *rec = FindRecordForCommand();
+	if (!rec) {
+		Log("hlab_botskill: bot not found.");
+		return;
+	}
+	float v = (float)atof(g_engfuncs.pfnCmd_Argv(2));
+	rec->skillOverride = Clamp(v, 0.0f, 100.0f);
+	if (rec->brain) rec->brain->SetServerSkill(rec->skillOverride);
+	rec->appliedSkill = rec->skillOverride;
+	Log("bot \"%s\" skill override -> %.0f.", rec->name, rec->skillOverride);
+}
+
+void CmdReload()
+{
+	// Re-exec the addon config and reload name/chat assets.
+	char cmd[256];
+	AddonJoin(cmd, (int)sizeof(cmd), "hlab.cfg");
+	char execCmd[320];
+	Format(execCmd, (int)sizeof(execCmd), "exec %s\n", cmd);
+	g_engfuncs.pfnServerCommand(execCmd);
+	LoadNames();
+	LoadChatBanks();
+	ReadCvars();
+	Log("HLAB reloaded (config exec queued, names/chat refreshed). Effective skill %.0f.", EffectiveSkill());
+}
+
+void RegisterServerCommands()
+{
+	if (g_state.cmdsRegistered || !g_engfuncs.pfnAddServerCommand) return;
+	g_engfuncs.pfnAddServerCommand("hlab_add", CmdAddBot);
+	g_engfuncs.pfnAddServerCommand("hlab_addbot", CmdAddBot);
+	g_engfuncs.pfnAddServerCommand("hlab_kickbot", CmdKickBot);
+	g_engfuncs.pfnAddServerCommand("hlab_killbots", CmdKillBots);
+	g_engfuncs.pfnAddServerCommand("hlab_status", CmdStatus);
+	g_engfuncs.pfnAddServerCommand("hlab_nav_info", CmdNavInfo);
+	g_engfuncs.pfnAddServerCommand("hlab_nav_rebuild", CmdNavRebuild);
+	g_engfuncs.pfnAddServerCommand("hlab_setskill", CmdSetSkill);
+	g_engfuncs.pfnAddServerCommand("hlab_botskill", CmdBotSkill);
+	g_engfuncs.pfnAddServerCommand("hlab_reload", CmdReload);
+	g_state.cmdsRegistered = true;
+}
+
+void RegisterCvars()
+{
+	if (g_state.cvarsRegistered || !g_engfuncs.pfnCVarRegister) return;
+	for (int i = 0; i < kCvarCount; i++) {
+		StrCopy(g_cvarStrings[i], (int)sizeof(g_cvarStrings[i]), kCvarDefs[i].def);
+		memset(&g_cvarStorage[i], 0, sizeof(cvar_t));
+		g_cvarStorage[i].name = kCvarDefs[i].name;
+		g_cvarStorage[i].string = g_cvarStrings[i];
+		g_cvarStorage[i].flags = 0;
+		g_cvarStorage[i].value = (float)atof(kCvarDefs[i].def);
+		g_engfuncs.pfnCVarRegister(&g_cvarStorage[i]);
+	}
+	g_state.cvarsRegistered = true;
+}
+
+void EnsureInit()
+{
+	if (!g_engfuncs.pfnAlertMessage && !g_engfuncs.pfnCVarRegister) return;
+	RegisterCvars();
+	RegisterServerCommands();
+	if (!g_state.assetsLoaded) {
+		ResolveGameDir();
+		ResolveAddonDir();
+		LoadNames();
+		LoadChatBanks();
+		unsigned int seed = 0xB07B07u;
+		if (gpGlobals) seed ^= (unsigned int)(gpGlobals->time * 1000.0f) ^ (unsigned int)gpGlobals->mapname;
+		seed ^= (unsigned int)(gpGlobals ? gpGlobals->maxClients : 1) * 2654435761u;
+		g_state.rng.Seed(seed ? seed : 1);
+		g_state.assetsLoaded = true;
+	}
+	ReadCvars();
+	if (!g_state.autocfgDone && gpGlobals && g_state.cfg.autocfg) {
+		char path[512];
+		AddonJoin(path, (int)sizeof(path), "hlab.cfg");
+		if (FileExistsPath(path)) {
+			char execCmd[560];
+			Format(execCmd, (int)sizeof(execCmd), "exec %s\n", path);
+			g_engfuncs.pfnServerCommand(execCmd);
+			g_state.autocfgDone = true;
+		} else {
+			g_state.autocfgDone = true; // nothing to exec; don't retry every frame
+		}
+	}
+}
+
+void ClearAllRecords()
+{
+	for (int i = 0; i < 64; i++)
+		CleanupRecord(i);
+	g_state.pickups.Free();
+	g_state.noises.Free();
+	memset(g_state.prevFiring, 0, sizeof(g_state.prevFiring));
+}
+
+} // namespace
+
+// Original game-DLL entry point, set by the linked glue (see header).
+void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
+
+// ------------------------------------------------------------- logging
+void Log(const char *fmt, ...)
+{
+	if (!g_engfuncs.pfnAlertMessage) return;
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	buf[sizeof(buf) - 1] = 0;
+	g_engfuncs.pfnAlertMessage(at_logged, "[HLAB] %s\n", buf);
+}
+
+void LogDebug(const char *fmt, ...)
+{
+	if (!g_state.cfg.debug) return;
+	if (!g_engfuncs.pfnAlertMessage) return;
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	buf[sizeof(buf) - 1] = 0;
+	g_engfuncs.pfnAlertMessage(at_logged, "[HLAB] %s\n", buf);
+}
+
+// ------------------------------------------------------- hook entrypoints
+void OnPluginAttach()
+{
+	EnsureInit();
+	Log("HL Advanced Bots loaded. Type 'hlab_status' in the server console.");
+}
+
+void OnPluginDetach()
+{
+	for (int i = 1; i < 64; i++)
+		if (g_bots[i]) KickRecord(g_bots[i]);
+	ClearAllRecords();
+}
+
+void OnGameInit()
+{
+	EnsureInit();
+	if (gpGlobals)
+		g_state.maxClients = gpGlobals->maxClients > 0 ? gpGlobals->maxClients : 32;
+}
+
+void OnServerActivate(int edictCount, int maxClients)
+{
+	EnsureInit();
+	ClearAllRecords();
+	g_state.edictCount = edictCount;
+	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
+	g_state.mapActive = true;
+	g_state.firstBloodDone = false;
+	g_state.lastChatAt = -100.0f;
+	ReadCvars();
+	g_state.nextJoinAt = gpGlobals->time + g_state.cfg.joinDelay * 1.5f;
+	BuildCurrentMapNav(false);
+}
+
+void OnServerDeactivate()
+{
+	ClearAllRecords();
+	g_state.mapActive = false;
+	g_state.navReady = false;
+}
+
+void OnClientPutInServer(edict_t *ent)
+{
+	int index = EntIndex(ent);
+	if (index < 1 || index >= 64) return;
+	BotRecord *rec = g_bots[index];
+	if (!rec || rec->ent != ent || rec->putInServer) return;
+	rec->putInServer = true;
+	rec->joinedAt = gpGlobals->time;
+	ApplyBotModel(*rec);
+	CopyNameFromClient(*rec);
+	MaybeSay(*rec, CountClients(true) <= 1 ? CH_GREET : CH_SPAWN, 0.55f);
+	LogDebug("bot \"%s\" entered slot %d", rec->name, index);
+}
+
+void OnClientDisconnect(edict_t *ent)
+{
+	int index = EntIndex(ent);
+	if (index < 1 || index >= 64) return;
+	if (g_bots[index] && g_bots[index]->ent == ent)
+		CleanupRecord(index);
+}
+// (CopyNameFromClient is defined with the other client helpers above.)
+
+void OnClientKill(edict_t *ent)
+{
+	int index = EntIndex(ent);
+	if (index < 1 || index >= 64) return;
+	BotRecord *rec = g_bots[index];
+	if (rec && rec->ent == ent)
+		MaybeSay(*rec, CH_DEATH, 0.3f);
+}
+
+bool OnClientCommand(edict_t *ent)
+{
+	if (!g_engfuncs.pfnCmd_Argv || !g_engfuncs.pfnClientPrintf) return false;
+	const char *cmd = g_engfuncs.pfnCmd_Argv(0);
+	if (!cmd) return false;
+	if (!StrEqualCI(cmd, "hlab_status") && !StrEqualCI(cmd, "hlab_help"))
+		return false;
+	char buf[512];
+	Format(buf, (int)sizeof(buf),
+		"HLAB: %d bot(s) running, skill %.0f (%s). Server owners: see addons/hlab/hlab.cfg\n",
+		CountClients(true), EffectiveSkill(), SkillLevelName(g_state.cfg.difficulty));
+	g_engfuncs.pfnClientPrintf(ent, print_console, buf);
+	return true;
+}
+
+void OnPlayerPreThink(edict_t *ent)
+{
+	int index = EntIndex(ent);
+	if (index < 1 || index >= 64) return;
+	BotRecord *rec = g_bots[index];
+	if (!rec || !rec->brain || rec->ent != ent) return;
+	if (!g_engfuncs.pfnRunPlayerMove) return;
+
+	BotSense sense;
+	BuildSense(*rec, sense);
+	DetectPickupGains(*rec, sense);
+	// Re-read gained ammo into this sense (DetectPickupGains filled rec).
+	memcpy(sense.ammoGained, rec->gainedAmmo, sizeof(sense.ammoGained));
+	memset(rec->gainedAmmo, 0, sizeof(rec->gainedAmmo));
+
+	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
+	BotCmd cmd;
+	rec->brain->Think(sense, world, cmd);
+	ApplyCmd(*rec, cmd);
+
+	// Chat reactions.
+	Bot *brain = rec->brain;
+	if (brain->JustSpawned()) {
+		brain->ClearJustSpawned();
+		MaybeSay(*rec, CH_SPAWN, 0.3f);
+	}
+	if (brain->LastKillTime() > rec->lastKillSeen) {
+		rec->lastKillSeen = brain->LastKillTime();
+		float chance = brain->Params().chatChance * 0.8f;
+		if (!g_state.firstBloodDone) {
+			g_state.firstBloodDone = true;
+			MaybeSay(*rec, CH_FIRST, 0.9f);
+		} else {
+			MaybeSay(*rec, CH_KILL, chance);
+		}
+	}
+	// Death transition chat.
+	if (rec->wasAlive && !sense.alive)
+		MaybeSay(*rec, CH_DEATH, 0.5f);
+	rec->wasAlive = sense.alive;
+}
+
+void OnStartFrame()
+{
+	EnsureInit();
+	if (!gpGlobals || !gpGlobals->time) return;
+	float now = gpGlobals->time;
+	ScanFiringForNoise();
+	if (now >= g_state.nextManagerAt) {
+		g_state.nextManagerAt = now + 0.5f;
+		ManagerTick(now);
+	}
+}
+
+} // namespace hlab

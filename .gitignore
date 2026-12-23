@@ -1,0 +1,12 @@
+build32/
+build-test/
+dist/
+*.o
+__pycache__/
+# Generated per-server navgraph caches (recreated on first map load)
+addons/hlab/nav/*.nav
+packaging/addons/hlab/nav/*.nav
+# Standalone assets are staged from packaging/addons/hlab/ by `make standalone`
+packaging/standalone/hlab/hlab.cfg
+packaging/standalone/hlab/names.txt
+packaging/standalone/hlab/chat.txt
