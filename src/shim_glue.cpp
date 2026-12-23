@@ -181,8 +181,23 @@ void shim_StartFrame(void)
 void ShimMilestone(const char *msg)
 {
 	Log("shim: %s", msg);
+	fprintf(stderr, "[HLAB-SHIM] %s\n", msg); // unbuffered: survives stdout buffering
+	fflush(stderr);
 	if (getenv("HLAB_SHIM_DEBUG")) {
-		FILE *f = fopen("hlab/shim_debug.log", "a");
+		static char path[512] = "";
+		if (!path[0]) {
+			// Resolve "<shimdir>/../shim_debug.log" so the file lands
+			// next to the game dir regardless of the server CWD.
+			Dl_info info;
+			if (dladdr((void *)&ShimMilestone, &info) && info.dli_fname) {
+				const char *slash = strrchr(info.dli_fname, '/');
+				if (slash)
+					snprintf(path, sizeof(path), "%.*s/../shim_debug.log", (int)(slash - info.dli_fname), info.dli_fname);
+			}
+			if (!path[0])
+				snprintf(path, sizeof(path), "hlab/shim_debug.log");
+		}
+		FILE *f = fopen(path, "a");
 		if (f) {
 			fprintf(f, "%s\n", msg);
 			fclose(f);
