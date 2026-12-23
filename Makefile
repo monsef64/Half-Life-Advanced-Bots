@@ -44,7 +44,7 @@ $(TARGET): $(OBJS)
 
 $(SHIM_TARGET): $(SHIM_OBJS)
 	mkdir -p $(dir $@)
-	$(CXX) $(M32) $(LDFLAGS) -o $@ $(SHIM_OBJS) -lc -lm -Wl,--no-as-needed -ldl
+	$(CXX) $(M32) $(LDFLAGS) -o $@ $(SHIM_OBJS) -lc -lm -Wl,--no-as-needed -Wl,--version-script=src/shim.exports -ldl
 	@echo "Built $@"
 	@readelf -h $@ 2>/dev/null | grep -E "Class|Machine" || true
 

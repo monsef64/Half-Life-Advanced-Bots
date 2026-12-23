@@ -111,10 +111,15 @@ globalvars_t *g_pendingGlobals = NULL;
 // Same bodies/orderings as dllapi.cpp (the Metamod glue), calling the
 // original through g_origFuncs instead of metamod's table.
 
+void ShimMilestone(const char *msg); // defined below, before TryLoadOriginal
+
 void shim_GameInit(void)
 {
+	ShimMilestone("GameInit: calling original");
 	if (g_origFuncs.pfnGameInit) g_origFuncs.pfnGameInit();
+	ShimMilestone("GameInit: original returned, calling HLAB");
 	OnGameInit();
+	ShimMilestone("GameInit: HLAB done");
 }
 
 void shim_ClientDisconnect(edict_t *pEntity)
@@ -169,11 +174,33 @@ void shim_StartFrame(void)
 
 // ------------------------------------------------- original loading
 
+// Milestone logging for the shim load sequence: always to the
+// engine console ([HLAB] prefix), and additionally appended to
+// hlab/shim_debug.log when HLAB_SHIM_DEBUG is set (used by CI to
+// pinpoint early-load crashes even if the console dies with us).
+void ShimMilestone(const char *msg)
+{
+	Log("shim: %s", msg);
+	if (getenv("HLAB_SHIM_DEBUG")) {
+		FILE *f = fopen("hlab/shim_debug.log", "a");
+		if (f) {
+			fprintf(f, "%s\n", msg);
+			fclose(f);
+		}
+	}
+}
+
 bool TryLoadOriginal(const char *path)
 {
 	if (!path || !path[0]) return false;
 	void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	if (!handle) return false;
+	if (!handle) {
+		const char *err = dlerror();
+		char buf[640];
+		snprintf(buf, sizeof(buf), "dlopen(%s) failed: %s", path, err ? err : "?");
+		ShimMilestone(buf);
+		return false;
+	}
 	GIVEFNPTRS_FN giveFnptrs = (GIVEFNPTRS_FN)dlsym(handle, "GiveFnptrsToDll");
 	// Refuse to wrap ourselves (if a search path ever points back at
 	// this very library, forwarding would recurse forever).
@@ -186,6 +213,11 @@ bool TryLoadOriginal(const char *path)
 	g_origGetEntityAPI2 = (GETENTITYAPI2_FN)dlsym(handle, "GetEntityAPI2");
 	g_origGetNewDllFunctions = (GETNEWDLLFUNCTIONS_FN)dlsym(handle, "GetNewDLLFunctions");
 	snprintf(g_origPath, sizeof(g_origPath), "%s", path);
+	{
+		char buf[640];
+		snprintf(buf, sizeof(buf), "loaded original DLL candidate: %s", path);
+		ShimMilestone(buf);
+	}
 	return true;
 }
 
@@ -194,6 +226,7 @@ bool TryLoadOriginal(const char *path)
 void LoadOriginalDll()
 {
 	if (g_origGiveFnptrs) return; // already loaded
+	ShimMilestone("LoadOriginalDll: probing for original game DLL");
 
 	bool loaded = false;
 	const char *envPath = getenv("HLAB_ORIGDLL");
@@ -267,8 +300,10 @@ void LoadOriginalDll()
 void ForwardGiveFnptrs()
 {
 	if (!g_origGiveFnptrs || g_origForwarded || !g_pendingEngfuncs) return;
+	ShimMilestone("forwarding GiveFnptrsToDll to original");
 	g_origGiveFnptrs(g_pendingEngfuncs, g_pendingGlobals);
 	g_origForwarded = true;
+	ShimMilestone("original GiveFnptrsToDll returned");
 	Log("standalone shim wrapping original game DLL: %s", g_origPath);
 }
 
@@ -323,6 +358,7 @@ C_DLLEXPORT int GetEntityAPI2(DLL_FUNCTIONS *pFunctionTable, int *interfaceVersi
 
 	pfnOrigClientUserInfoChanged = g_origFuncs.pfnClientUserInfoChanged;
 
+	ShimMilestone("GetEntityAPI2: installing hook table");
 	// Start from a verbatim copy of the original table (every entry
 	// forwards to Valve's code), then splice in our hooks.
 	memcpy(pFunctionTable, &g_origFuncs, sizeof(DLL_FUNCTIONS));

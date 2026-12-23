@@ -146,7 +146,7 @@ jobs:
       - name: Run server and verify console output
         run: |
           cd "$HLDS_DIR"
-          setsid stdbuf -oL -eL ./hlds_run -game hlab +map crossfire +maxplayers 8 -port 27015 </dev/null >console.log 2>&1 &
+          HLAB_SHIM_DEBUG=1 setsid stdbuf -oL -eL ./hlds_run -game hlab +map crossfire +maxplayers 8 -port 27015 </dev/null >console.log 2>&1 &
           SRVPID=$!
           sleep 70
           kill -TERM -"$SRVPID" 2>/dev/null || true
@@ -155,7 +155,7 @@ jobs:
           echo "===== HLDS ${{ matrix.build }} console.log ====="
           cat console.log
           echo "===== checks ====="
-          DIAG=$( { head -n 15 console.log; echo ---TAIL---; tail -n 25 console.log; } | paste -sd ';' - | sed 's/%/%25/g' )
+          DIAG=$( { head -n 12 console.log; echo ---TAIL---; tail -n 18 console.log; echo ---SHIMLOG---; cat hlab/shim_debug.log 2>/dev/null; } | paste -sd ';' - | sed 's/%/%25/g' )
           grep -q "standalone shim wrapping original game DLL" console.log || { echo "::error::CHECK FAILED (shim wrap line missing). Console: $DIAG"; exit 1; }
           grep -q "HL Advanced Bots loaded" console.log || { echo "::error::CHECK FAILED (HLAB loaded line missing). Console: $DIAG"; exit 1; }
           grep -qE "navgraph (built|loaded|building)" console.log || { echo "::error::CHECK FAILED (navgraph line missing). Console: $DIAG"; exit 1; }
@@ -166,5 +166,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hlds-${{ matrix.build }}-console
-          path: "**/console.log"
+          path: |
+            **/console.log
+            **/shim_debug.log
           if-no-files-found: warn

@@ -1,0 +1,8 @@
+{
+  global:
+    GiveFnptrsToDll;
+    GetEntityAPI2;
+    GetNewDLLFunctions;
+  local:
+    *;
+};
