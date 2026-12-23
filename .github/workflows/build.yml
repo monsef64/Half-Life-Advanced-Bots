@@ -118,14 +118,19 @@ jobs:
       - name: Download HLDS ${{ matrix.build }}
         run: |
           mkdir -p hlds-work
-          curl -fL -o hlds.tar.gz "https://github.com/hlds-run/hlds-builds/releases/download/${{ matrix.build }}/hlds-${{ matrix.build }}-linux.tar.gz"
-          tar -xzf hlds.tar.gz -C hlds-work
-          HLDS_REL=$(dirname "$(find hlds-work -maxdepth 3 -name hlds_run -type f | head -n1)")
-          if [ -z "$HLDS_REL" ] || [ ! -x "$GITHUB_WORKSPACE/$HLDS_REL/hlds_run" ]; then
-            echo "ERROR: hlds_run not found in tarball; contents were:"
-            find hlds-work -maxdepth 3 | sort | head -60
+          URL="https://github.com/hlds-run/hlds-builds/releases/download/${{ matrix.build }}/hlds-${{ matrix.build }}-linux.tar.gz"
+          echo "Downloading $URL"
+          curl -fL -o hlds.tar.gz "$URL" || { echo "::error::download failed for $URL"; exit 1; }
+          ls -la hlds.tar.gz
+          tar -xzf hlds.tar.gz -C hlds-work || { echo "::error::tar extraction failed"; exit 1; }
+          CANDIDATE=$(find hlds-work -maxdepth 5 -name hlds_run | head -n1)
+          if [ -z "$CANDIDATE" ]; then
+            LISTING=$(find hlds-work -maxdepth 4 | sort | head -n 40 | paste -sd ';' -)
+            echo "::error::hlds_run not found in tarball. Contents: $LISTING"
             exit 1
           fi
+          HLDS_REL=$(dirname "$CANDIDATE")
+          chmod +x "$CANDIDATE" || true
           echo "HLDS_DIR=$GITHUB_WORKSPACE/$HLDS_REL" >> "$GITHUB_ENV"
           echo "HLDS root: $GITHUB_WORKSPACE/$HLDS_REL"
           ls -la "$HLDS_REL"
