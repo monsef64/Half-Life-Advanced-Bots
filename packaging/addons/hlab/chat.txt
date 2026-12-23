@@ -1,0 +1,34 @@
+# HLAB bot chat lines. Format:  category|text
+# Categories: spawn | kill | death | first | greet
+# Lines starting with # are ignored. If this file is missing, built-in
+# lines are used. Keep lines short and free of double quotes.
+spawn|hi all
+spawn|hey, glhf
+spawn|ready to frag
+spawn|let's go
+spawn|hello everyone
+spawn|time to hunt
+spawn|yo
+spawn|good luck all
+greet|hey everyone
+greet|hi all, have fun
+greet|hello!
+kill|gotcha
+kill|nice try
+kill|see ya
+kill|boom
+kill|haha got you
+kill|owned
+kill|better luck next time
+kill|too easy?
+death|damn
+death|nice shot
+death|ow...
+death|you got me
+death|ouch
+death|wtf was that
+death|unlucky
+death|gg
+first|first frag!
+first|first blood!
+first|drew first blood
