@@ -152,7 +152,16 @@ jobs:
           echo "===== HLDS ${{ matrix.build }} console.log ====="
           cat console.log
           echo "===== checks ====="
-          grep -q "standalone shim wrapping original game DLL" console.log
-          grep -q "HL Advanced Bots loaded" console.log
-          grep -qE "navgraph (built|loaded|building)" console.log
+          DIAG=$( { head -n 15 console.log; echo ---TAIL---; tail -n 25 console.log; } | paste -sd ';' - | sed 's/%/%25/g' )
+          grep -q "standalone shim wrapping original game DLL" console.log || { echo "::error::CHECK FAILED (shim wrap line missing). Console: $DIAG"; exit 1; }
+          grep -q "HL Advanced Bots loaded" console.log || { echo "::error::CHECK FAILED (HLAB loaded line missing). Console: $DIAG"; exit 1; }
+          grep -qE "navgraph (built|loaded|building)" console.log || { echo "::error::CHECK FAILED (navgraph line missing). Console: $DIAG"; exit 1; }
           echo "SMOKE OK for HLDS build ${{ matrix.build }}"
+
+      - name: Upload server console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlds-${{ matrix.build }}-console
+          path: "**/console.log"
+          if-no-files-found: warn
