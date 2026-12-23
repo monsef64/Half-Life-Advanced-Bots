@@ -158,7 +158,7 @@ jobs:
           echo "===== HLDS ${{ matrix.build }} console.log ====="
           cat console.log
           echo "===== checks ====="
-          DIAG="proc_alive=$ALIVE;$( { head -n 12 console.log; echo ---TAIL---; tail -n 18 console.log; echo ---SHIMLOG---; cat hlab/shim_debug.log 2>/dev/null; } | paste -sd ';' - | sed 's/%/%25/g' )"
+          DIAG="proc_alive=$ALIVE;$( { grep -m 30 'HLAB-SHIM' console.log; echo ---TAIL---; tail -n 12 console.log; echo ---SHIMFILES---; find . -name 'shim_debug.log' -exec ls -la {} + 2>/dev/null; find . -name 'shim_debug.log' -exec head -n 30 {} + 2>/dev/null; echo ---LIBLIST---; cat hlab/liblist.gam 2>/dev/null; } | paste -sd ';' - | sed 's/%/%25/g' )"
           grep -q "standalone shim wrapping original game DLL" console.log || { echo "::error::CHECK FAILED (shim wrap line missing). Console: $DIAG"; exit 1; }
           grep -q "HL Advanced Bots loaded" console.log || { echo "::error::CHECK FAILED (HLAB loaded line missing). Console: $DIAG"; exit 1; }
           grep -qE "navgraph (built|loaded|building)" console.log || { echo "::error::CHECK FAILED (navgraph line missing). Console: $DIAG"; exit 1; }
