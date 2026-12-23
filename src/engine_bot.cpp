@@ -715,8 +715,14 @@ void CleanupRecord(int index)
 void KickRecord(BotRecord *rec)
 {
 	if (!rec) return;
+	// Strip quotes so the quoted kick command cannot break
+	// (names come from names.txt / engine-assigned text).
+	char safe[64];
+	StrCopy(safe, (int)sizeof(safe), rec->name);
+	for (int i = 0; safe[i]; i++)
+		if (safe[i] == '"') safe[i] = '\'';
 	char buf[160];
-	Format(buf, (int)sizeof(buf), "kick \"%s\"\n", rec->name);
+	Format(buf, (int)sizeof(buf), "kick \"%s\"\n", safe);
 	g_engfuncs.pfnServerCommand(buf);
 }
 
@@ -746,6 +752,8 @@ bool PickUnusedName(char *out, int size)
 	Format(out, size, "Bot_%d", g_state.rng.RangeInt(100, 999));
 	return true;
 }
+
+void ApplyBotModel(BotRecord &rec);
 
 bool AddBot(float skillOverride)
 {
@@ -779,6 +787,11 @@ bool AddBot(float skillOverride)
 	rec->brain->Init(index, name, skill, g_state.rng);
 	rec->appliedSkill = skill;
 	g_bots[index] = rec;
+	// Complete the fake-client handshake right away (name/model +
+	// ClientUserInfoChanged).  Without it the engine never finishes
+	// connecting the client: ClientPutInServer never fires and the
+	// manager would kick the bot as "never entered the game".
+	ApplyBotModel(*rec);
 	LogDebug("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
 		skillOverride >= 0.0f ? " [override]" : "");
 	return true;
@@ -799,10 +812,17 @@ void ApplyBotModel(BotRecord &rec)
 			validCount++;
 		}
 	}
-	if (validCount == 0) return;
-	const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
+	// Always notify the game DLL, even if no model file validated:
+	// ClientUserInfoChanged is what completes a fake client's
+	// connection (it triggers ClientPutInServer).  Skipping it
+	// leaves the bot stuck in "connecting" until it is dropped.
 	char *info = g_engfuncs.pfnGetInfoKeyBuffer(rec.ent);
-	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
+	if (!info) return;
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "name", rec.name);
+	if (validCount > 0) {
+		const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
+		g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
+	}
 	if (pfnOrigClientUserInfoChanged)
 		pfnOrigClientUserInfoChanged(rec.ent, info);
 }
@@ -1203,7 +1223,7 @@ void ManagerTick(float now)
 			CleanupRecord(i);
 			continue;
 		}
-		if (!rec->putInServer && now - rec->joinedAt > 10.0f) {
+		if (!rec->putInServer && now - rec->joinedAt > 20.0f) {
 			Log("bot \"%s\" never entered the game; removing.", rec->name);
 			KickRecord(rec);
 			CleanupRecord(i);
