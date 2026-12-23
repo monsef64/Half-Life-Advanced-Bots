@@ -95,13 +95,14 @@ jobs:
   # current) and verify the server boots, the shim wraps the
   # original game DLL, and the navgraph builds.
   smoke:
-    name: smoke HLDS ${{ matrix.build }} (standalone)
+    name: smoke HLDS ${{ matrix.build }} control=${{ matrix.control }}
     needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         build: ['8684', '10211']
+        control: [false, true]
     steps:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
@@ -137,8 +138,16 @@ jobs:
           echo "HLDS_DIR=$GITHUB_WORKSPACE/$HLDS_REL" >> "$GITHUB_ENV"
           echo "HLDS root: $GITHUB_WORKSPACE/$HLDS_REL"
           ls -la "$HLDS_REL"
+          # Stage steamclient.so where the engine looks for it
+          # (~/.steam/sdk32/); older binaries crash in breakpad init
+          # when it is missing.
+          mkdir -p ~/.steam/sdk32
+          SC=$(find "$HLDS_REL" -name 'steamclient.so' | head -n1)
+          if [ -n "$SC" ]; then cp "$SC" ~/.steam/sdk32/steamclient.so; echo "staged steamclient.so from $SC"; else echo "no steamclient.so in tarball"; fi
+          find "$HLDS_REL" -name '*steam*' | head -20
 
       - name: Install standalone mod into HLDS
+        if: ${{ !matrix.control }}
         run: |
           unzip -q artifacts/hlab-standalone-*.zip -d "$HLDS_DIR"
           find "$HLDS_DIR/hlab" -type f | sort
@@ -146,9 +155,9 @@ jobs:
       - name: Run server and verify console output
         run: |
           cd "$HLDS_DIR"
-          HLAB_SHIM_DEBUG=1 setsid stdbuf -oL -eL ./hlds_run -game hlab +map crossfire +maxplayers 8 -port 27015 </dev/null >console.log 2>&1 &
+          LD_DEBUG=files HLAB_SHIM_DEBUG=1 setsid stdbuf -oL -eL ./hlds_run -game ${{ matrix.control && 'valve' || 'hlab' }} +map crossfire +maxplayers 8 -port 27015 </dev/null >console.log 2>&1 &
           SRVPID=$!
-          sleep 70
+          sleep 100
           ALIVE=$(pgrep -x hlds_linux >/dev/null 2>&1 && echo yes || echo no)
           kill -INT -"$SRVPID" 2>/dev/null || true
           sleep 3
@@ -158,11 +167,17 @@ jobs:
           echo "===== HLDS ${{ matrix.build }} console.log ====="
           cat console.log
           echo "===== checks ====="
-          DIAG="proc_alive=$ALIVE;$( { grep -m 30 'HLAB-SHIM' console.log; echo ---TAIL---; tail -n 12 console.log; echo ---SHIMFILES---; find . -name 'shim_debug.log' -exec ls -la {} + 2>/dev/null; find . -name 'shim_debug.log' -exec head -n 30 {} + 2>/dev/null; echo ---LIBLIST---; cat hlab/liblist.gam 2>/dev/null; } | paste -sd ';' - | sed 's/%/%25/g' )"
-          grep -q "standalone shim wrapping original game DLL" console.log || { echo "::error::CHECK FAILED (shim wrap line missing). Console: $DIAG"; exit 1; }
-          grep -q "HL Advanced Bots loaded" console.log || { echo "::error::CHECK FAILED (HLAB loaded line missing). Console: $DIAG"; exit 1; }
-          grep -qE "navgraph (built|loaded|building)" console.log || { echo "::error::CHECK FAILED (navgraph line missing). Console: $DIAG"; exit 1; }
-          echo "SMOKE OK for HLDS build ${{ matrix.build }}"
+          DIAG="proc_alive=$ALIVE;$( { grep -m 30 'HLAB-SHIM' console.log; echo ---LDDEBUG---; grep -m 8 'hl_i386' console.log; echo ---CROSSFIRE---; grep -m 5 'crossfire' console.log; echo ---TAIL---; tail -n 12 console.log; echo ---SHIMFILES---; find . -name 'shim_debug.log' -exec ls -la {} + 2>/dev/null; find . -name 'shim_debug.log' -exec head -n 30 {} + 2>/dev/null; } | paste -sd ';' - | sed 's/%/%25/g' )"
+          if [ "${{ matrix.control }}" = "true" ]; then
+            [ "$ALIVE" = "yes" ] || { echo "::error::CHECK FAILED (stock control server not alive at probe). Console: $DIAG"; exit 1; }
+            grep -q "Protocol version 48" console.log || { echo "::error::CHECK FAILED (stock control missing banner). Console: $DIAG"; exit 1; }
+            echo "STOCK CONTROL OK for HLDS build ${{ matrix.build }}"
+          else
+            grep -q "standalone shim wrapping original game DLL" console.log || { echo "::error::CHECK FAILED (shim wrap line missing). Console: $DIAG"; exit 1; }
+            grep -q "HL Advanced Bots loaded" console.log || { echo "::error::CHECK FAILED (HLAB loaded line missing). Console: $DIAG"; exit 1; }
+            grep -qE "navgraph (built|loaded|building)" console.log || { echo "::error::CHECK FAILED (navgraph line missing). Console: $DIAG"; exit 1; }
+            echo "SMOKE OK for HLDS build ${{ matrix.build }}"
+          fi
 
       - name: Upload server console log
         if: always()
