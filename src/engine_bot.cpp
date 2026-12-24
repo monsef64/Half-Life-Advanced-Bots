@@ -1704,17 +1704,23 @@ edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 	pfnOrigSpawn(g); // DispatchSpawn -> CGargantua::Spawn()
 	g->v.health = 900.0f;
 	g->v.max_health = 900.0f;
+	Log("hlab_garg: spawned '%s' modelindex=%d at (%.0f,%.0f,%.0f)",
+	    Sz(g->v.classname), g->v.modelindex,
+	    g->v.origin[0], g->v.origin[1], g->v.origin[2]);
 	// Snap to the requested spot in case Spawn repositioned it.
 	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
 	else memcpy(g->v.origin, o, sizeof(o));
 	return g;
 }
 
-// Helicopter/nuke anchor: on crossfire the Apache's entities mark the
-// pad.  Fallbacks: env_explosion spots, then the player-spawn
-// centroid (yaw faces that centroid).
-bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
+// Helicopter/nuke anchor.  Priority: apache/heli/nuke entities
+// (SP-style maps), then env_explosion spots (crossfire's
+// airstrike area), then the mortar func_tanks overlooking the
+// helipad, then the player-spawn centroid.  The caller
+// ground-snaps the result onto a surface.
+bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw, char *desc, int descLen)
 {
+	if (desc && descLen > 0) desc[0] = 0;
 	outPos = Vec3(0, 0, 0);
 	outYaw = 0.0f;
 	int total = g_engfuncs.pfnNumberOfEntities ? g_engfuncs.pfnNumberOfEntities()
@@ -1722,6 +1728,10 @@ bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
 	if (total <= 0 || !g_engfuncs.pfnPEntityOfEntIndex) return false;
 	bool haveExplosion = false;
 	Vec3 explosionPos(0, 0, 0);
+	char explosionDesc[64];
+	explosionDesc[0] = 0;
+	bool haveTank = false;
+	Vec3 tankPos(0, 0, 0);
 	Vec3 spawnSum(0, 0, 0);
 	int spawnCount = 0;
 	for (int i = 1; i <= total; i++) {
@@ -1734,11 +1744,18 @@ bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
 		    StrContainsCI(tn, "nuke")) {
 			outPos = ToVec(e->v.origin);
 			outYaw = e->v.angles[1];
+			if (desc) snprintf(desc, descLen, "%s '%s'", cn, tn);
 			return true;
 		}
 		if (!haveExplosion && StrContainsCI(cn, "env_explosion")) {
 			explosionPos = ToVec(e->v.origin);
 			haveExplosion = true;
+			snprintf(explosionDesc, sizeof(explosionDesc),
+			         "env_explosion '%s'", tn);
+		}
+		if (!haveTank && StrContainsCI(cn, "func_tank")) {
+			tankPos = ToVec(e->v.origin);
+			haveTank = true;
 		}
 		if (StrContainsCI(cn, "info_player_start") ||
 		    StrContainsCI(cn, "info_player_deathmatch") ||
@@ -1754,11 +1771,20 @@ bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
 		outPos = explosionPos;
 		Vec3 d = centroid - outPos;
 		outYaw = atan2f(d.y, d.x) * 57.29578f;
+		if (desc) snprintf(desc, descLen, "%s", explosionDesc);
+		return true;
+	}
+	if (haveTank) {
+		outPos = tankPos;
+		Vec3 d = centroid - outPos;
+		outYaw = atan2f(d.y, d.x) * 57.29578f;
+		if (desc) snprintf(desc, descLen, "func_tank (mortar)");
 		return true;
 	}
 	if (spawnCount > 0) {
 		outPos = centroid;
 		outYaw = 0.0f;
+		if (desc) snprintf(desc, descLen, "player-spawn centroid");
 		return true;
 	}
 	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
@@ -1766,9 +1792,41 @@ bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
 		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
 		outPos = ToVec(e->v.origin);
 		outPos.z += 36.0f;
+		if (desc) snprintf(desc, descLen, "first living player");
 		return true;
 	}
 	return false;
+}
+
+// Lift a spawn point out of solid brush and drop it onto the
+// nearest surface below - anchors often sit inside architecture
+// (bunker interiors, tower tops), where a spawned monster would
+// otherwise be stuck invisible inside the world.
+Vec3 GroundSnapPos(const Vec3 &pos)
+{
+	if (g_engfuncs.pfnPointContents) {
+		float p[3];
+		ToArr(pos, p);
+		if (g_engfuncs.pfnPointContents(p) != CONTENTS_SOLID)
+			return pos;
+	}
+	if (!g_engfuncs.pfnTraceLine) return pos;
+	Vec3 top = pos;
+	top.z += 400.0f;
+	Vec3 bot = pos;
+	bot.z -= 1000.0f;
+	float a[3], b[3];
+	ToArr(top, a);
+	ToArr(bot, b);
+	TraceResult tr;
+	memset(&tr, 0, sizeof(tr));
+	g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
+	if (tr.flFraction < 1.0f) {
+		Vec3 hit = ToVec(tr.vecEndPos);
+		hit.z += 2.0f;
+		return hit;
+	}
+	return pos;
 }
 
 bool SpawnGargantuaEvent()
@@ -1776,13 +1834,18 @@ bool SpawnGargantuaEvent()
 	if (GargantuaAlive()) return true;
 	Vec3 pos;
 	float yaw = 0.0f;
-	if (!FindGargantuaAnchor(pos, yaw)) {
+	char desc[96];
+	desc[0] = 0;
+	if (!FindGargantuaAnchor(pos, yaw, desc, (int)sizeof(desc))) {
 		Log("hlab_garg: no spawn anchor found on this map.");
 		return false;
 	}
-	edict_t *g = SpawnGargantuaAt(pos, yaw);
+	Vec3 snapped = GroundSnapPos(pos);
+	Log("hlab_garg: anchor %s at (%.0f,%.0f,%.0f) -> spawn at (%.0f,%.0f,%.0f)",
+	    desc, pos.x, pos.y, pos.z, snapped.x, snapped.y, snapped.z);
+	edict_t *g = SpawnGargantuaAt(snapped, yaw);
 	if (!g) {
-		Log("hlab_garg: monster_gargantua spawn failed (missing engine/game entry points?).");
+		Log("hlab_garg: monster_gargantua spawn failed (see earlier lines).");
 		return false;
 	}
 	g_state.gargEnt = g;
@@ -1918,6 +1981,8 @@ void UpdateThrownProps(float now)
 void CmdGarg()
 {
 	ReadCvars();
+	Log("hlab_garg requested (precached=%d).",
+	    g_state.bossAssetsPrecached ? 1 : 0);
 	if (GargantuaAlive()) {
 		Log("hlab_garg: a gargantua is already up (health %.0f).",
 		    g_state.gargEnt->v.health);
@@ -2123,6 +2188,10 @@ void OnGameInit()
 void OnServerActivate(int edictCount, int maxClients)
 {
 	EnsureInit();
+	// The engine is still in the loading state during
+	// ServerActivate, so precaching is legal here too - the
+	// fallback window if the pfnSpawn hook never fired.
+	OnEntitySpawnPrecache(NULL);
 	ClearAllRecords();
 	g_state.edictCount = edictCount;
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
