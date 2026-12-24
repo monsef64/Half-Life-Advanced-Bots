@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24f"
+#define HLAB_BUILD_STAMP "2026-12-24g"
 
 namespace {
 
@@ -216,13 +216,18 @@ struct EngineState {
 	bool bossAssetsPrecached;    // garg assets precached this map
 	bool gargQueued;             // spawn requested before precache; retry each map
 	float gargSpawnAt;
+	int gargRespawns;            // auto-spawns this map (capped: edict pool)
+	float gargDiedAt;            // last death time (respawn cooldown)
+	edict_t *gargCorpse;         // dead gargantua awaiting edict reap
+	float gargCorpseRemoveAt;
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
 		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
 		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false),
-		  gargQueued(false), gargSpawnAt(0.0f)
+		  gargQueued(false), gargSpawnAt(0.0f), gargRespawns(0),
+		  gargDiedAt(-1000.0f), gargCorpse(NULL), gargCorpseRemoveAt(0.0f)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -1788,7 +1793,14 @@ edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 	g->v.angles[0] = 0.0f;
 	g->v.angles[1] = yaw;
 	g->v.angles[2] = 0.0f;
-	pfnOrigSpawn(g); // DispatchSpawn -> CGargantua::Spawn()
+	// Some engines spawn inside CreateNamedEntity itself; only
+	// dispatch Spawn if that has not happened (a second Spawn
+	// would leak the eye-glow sprite edict on every spawn).
+	if (g->v.modelindex > 0 && g->v.health > 0.0f) {
+		Log("hlab_garg: engine auto-spawned it (modelindex %d); skipping extra Spawn.", g->v.modelindex);
+	} else {
+		pfnOrigSpawn(g); // DispatchSpawn -> CGargantua::Spawn()
+	}
 	g->v.health = 900.0f;
 	g->v.max_health = 900.0f;
 	Log("hlab_garg: spawned '%s' modelindex=%d at (%.0f,%.0f,%.0f)",
@@ -1891,23 +1903,28 @@ bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw, char *desc, int descLen)
 // otherwise be stuck invisible inside the world.
 Vec3 GroundSnapPos(const Vec3 &pos)
 {
-	if (g_engfuncs.pfnPointContents) {
-		float p[3];
-		ToArr(pos, p);
-		if (g_engfuncs.pfnPointContents(p) != CONTENTS_SOLID)
-			return pos;
-	}
 	if (!g_engfuncs.pfnTraceLine) return pos;
 	Vec3 top = pos;
 	top.z += 400.0f;
+	// Escape solid brush upward if the start point is buried.
+	if (g_engfuncs.pfnPointContents) {
+		float p[3];
+		ToArr(top, p);
+		int guard = 0;
+		while (g_engfuncs.pfnPointContents(p) == CONTENTS_SOLID && guard++ < 40) {
+			top.z += 16.0f;
+			ToArr(top, p);
+		}
+	}
 	Vec3 bot = pos;
-	bot.z -= 1000.0f;
+	bot.z -= 1200.0f;
 	float a[3], b[3];
 	ToArr(top, a);
 	ToArr(bot, b);
 	TraceResult tr;
 	memset(&tr, 0, sizeof(tr));
 	g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
+	if (tr.fStartSolid) return pos;
 	if (tr.flFraction < 1.0f) {
 		Vec3 hit = ToVec(tr.vecEndPos);
 		hit.z += 2.0f;
@@ -1953,9 +1970,22 @@ void UpdateGargantua(float now)
 {
 	edict_t *g = g_state.gargEnt;
 	if (g && (g->free || g->v.health <= 0.0f)) {
-		if (!g->free) Log("The gargantua is down!");
+		if (!g->free) {
+			Log("The gargantua is down!");
+			g_state.gargCorpse = g;
+			g_state.gargCorpseRemoveAt = now + 25.0f;
+			g_state.gargDiedAt = now;
+		}
 		g_state.gargEnt = NULL;
 		g = NULL;
+	}
+	// Reap the corpse edict once its death animation is done so
+	// repeated auto-respawns cannot exhaust the edict pool
+	// (ED_Alloc: no free edicts).
+	if (g_state.gargCorpse && now >= g_state.gargCorpseRemoveAt) {
+		if (!g_state.gargCorpse->free && g_engfuncs.pfnRemoveEntity)
+			g_engfuncs.pfnRemoveEntity(g_state.gargCorpse);
+		g_state.gargCorpse = NULL;
 	}
 	if (!g) {
 		// Queued spawn from an earlier request that found the
@@ -1966,11 +1996,14 @@ void UpdateGargantua(float now)
 			SpawnGargantuaEvent();
 		}
 		// Auto mode (default on): keep one up - spawn shortly
-		// after every map start, respawn after it dies.
+		// after every map start, respawn after it dies.  Cooldown
+		// and a per-map cap keep edict usage bounded.
 		if (g_state.cfg.gargantua && g_state.mapActive && g_state.cfg.enable &&
-		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f) {
+		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f &&
+		    now > g_state.gargDiedAt + 20.0f && g_state.gargRespawns < 10) {
 			g_state.nextGargCheckAt = now + 5.0f;
-			SpawnGargantuaEvent();
+			if (SpawnGargantuaEvent() && GargantuaAlive())
+				g_state.gargRespawns++;
 		}
 		return;
 	}
@@ -2306,6 +2339,8 @@ void OnServerActivate(int edictCount, int maxClients)
 	g_state.firstBloodDone = false;
 	g_state.gargEnt = NULL;
 	g_state.nextGargCheckAt = 0.0f;
+	g_state.gargRespawns = 0;
+	g_state.gargCorpse = NULL;
 	g_state.thrownProps.Clear();
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
