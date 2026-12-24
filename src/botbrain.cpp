@@ -115,6 +115,8 @@ void Bot::ResetForSpawn(const BotSense &sense)
 	m_aimErrTargetPitch = m_aimErrTargetYaw = 0;
 	m_nextDecision = sense.now;
 	m_unstuckPhase = 0;
+	m_doorWaitUntil = 0.0f;
+	m_doorNextPulseAt = 0.0f;
 	m_stuckTimer = 0;
 	m_prevHealth = sense.health;
 	m_justSpawned = true;
@@ -1087,6 +1089,42 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		}
 	}
 
+	// -- doors ------------------------------------------------------------
+	// A closed door/gate ahead: stop on OUR side at close range,
+	// face it, and pulse +use until it opens.  (The old stuck
+	// recovery backed away while mashing use, which flips
+	// rotating doors to swing the wrong way.)
+	if (!liveTarget && wantMove && sense.doorAhead &&
+	    Distance(sense.pos, sense.doorPos) < 200.0f) {
+		if (m_doorWaitUntil <= 0.0f) {
+			m_doorWaitUntil = now + 3.0f;
+			m_doorNextPulseAt = 0.0f;
+		}
+		if (now < m_doorWaitUntil) {
+			wantMove = false;
+			out.forwardMove = 0.0f;
+			out.sideMove = 0.0f;
+			float doorPitch, doorYaw;
+			AnglesToPoint(sense.eyePos, sense.doorPos + Vec3(0, 0, 10.0f),
+			              doorPitch, doorYaw);
+			FaceToward(doorPitch, doorYaw, dt, true);
+			if (now >= m_doorNextPulseAt) {
+				out.buttons |= 0x0020; // IN_USE pulse
+				m_doorNextPulseAt = now + 0.45f;
+			}
+		} else {
+			// Door never opened: treat the doorway as blocked,
+			// drop the path and replan around it.
+			m_doorWaitUntil = 0.0f;
+			Vec3 ahead = sense.pos + AngleVectors(m_viewPitch, m_viewYaw) * 70.0f;
+			world.BlockEdgeNear(sense.pos, ahead, m_now + 8.0f);
+			m_path.Clear();
+			m_nextDecision = m_now + 0.15f;
+		}
+	} else if (!sense.doorAhead) {
+		m_doorWaitUntil = 0.0f;
+	}
+
 	// -- stuck recovery overrides -----------------------------------------
 	int unstuck = UpdateStuck(sense, world, wantMove && !liveTarget);
 	if (unstuck == 1) { // jump + strafe left
@@ -1097,11 +1135,10 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		out.forwardMove = 0.75f;
 		out.sideMove = 0.85f;
 		out.buttons |= 0x0002;
-	} else if (unstuck == 3) { // back off, try +use on whatever blocks us, replan
+	} else if (unstuck == 3) { // back off and replan (doors: see above)
 		out.forwardMove = -0.8f;
 		out.sideMove = 0.3f;
 		out.buttons |= 0x0002; // IN_JUMP
-		out.buttons |= 0x0020; // IN_USE: buttons, doors, ladders sometimes need it
 	}
 
 	// Semi-auto fire pulse width: keep IN_ATTACK held briefly, then let

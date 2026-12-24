@@ -37,6 +37,14 @@ struct INavTracer {
 	// Falling from a down to b: flight path free of walls.
 	virtual bool SegmentFallClear(const Vec3 &a, const Vec3 &b) const = 0;
 	virtual bool PointInWater(const Vec3 &pos) const = 0;
+	// Is the straight segment a<->b blocked only by a door/gate
+	// the bot can open (touch or +use)?  Default false (fakes).
+	virtual bool SegmentDoorway(const Vec3 &a, const Vec3 &b,
+	                            Vec3 &outDoorPos) const
+	{
+		(void)a; (void)b; (void)outDoorPos;
+		return false;
+	}
 };
 
 // One scanned map entity.  Point entities carry their origin; brush

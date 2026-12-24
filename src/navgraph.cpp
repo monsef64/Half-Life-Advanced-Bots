@@ -4,7 +4,7 @@
 namespace hlab {
 
 namespace {
-const char kMagic[9] = "HLABNAV1";
+const char kMagic[9] = "HLABNAV2"; // v2: door edges
 const unsigned int kFormatVersion = 1;
 
 bool WriteAll(FILE *f, const void *data, int bytes)

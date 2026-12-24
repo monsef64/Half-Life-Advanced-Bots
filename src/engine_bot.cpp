@@ -591,6 +591,40 @@ struct EngineTracer : INavTracer {
 		return tr.flFraction >= 0.999f;
 	}
 
+	// Same-level segment blocked only by a door/gate panel.
+	// Floors at the quarter points must line up with the segment
+	// height (the midpoint sits inside the shut door brush, so
+	// it is not probed).
+	bool SegmentDoorway(const Vec3 &a, const Vec3 &b, Vec3 &outDoorPos) const
+	{
+		if (!g_engfuncs.pfnTraceHull) return false;
+		float s[3] = { a.x, a.y, a.z + 10.0f };
+		float e[3] = { b.x, b.y, b.z + 10.0f };
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceHull(s, e, TRUE, 1, NULL, &tr);
+		if (tr.flFraction >= 0.999f) return false; // clear: walkable's job
+		edict_t *hit = tr.pHit;
+		if (!hit || hit->free) return false;
+		const char *cn = Sz(hit->v.classname);
+		if (!StrContainsCI(cn, "door") && !StrContainsCI(cn, "gate"))
+			return false;
+		const float qs[2] = { 0.25f, 0.75f };
+		for (int i = 0; i < 2; i++) {
+			float t = qs[i];
+			float x = a.x + (b.x - a.x) * t;
+			float y = a.y + (b.y - a.y) * t;
+			float ze = a.z + (b.z - a.z) * t;
+			float fz = 0, nz = 0;
+			int contents = 0;
+			if (!ProbeFloor(x, y, ze + 60.0f, ze - 90.0f, fz, nz, contents))
+				return false;
+			if (fabsf(fz - ze) > 40.0f) return false;
+		}
+		outDoorPos = ToVec(tr.vecEndPos);
+		return true;
+	}
+
 	bool PointInWater(const Vec3 &pos) const
 	{
 		return PointContentsAt(pos.x, pos.y, pos.z) == CONTENTS_WATER;
@@ -1228,6 +1262,30 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 		sense.lastDamager = -1;
 	}
 	rec.lastHealth = sense.health;
+
+	// Door/gate probe: hull trace along the view; a door panel in
+	// the face means "closed door ahead" for the brain's door
+	// handling (stop on our side, face it, +use until it opens).
+	sense.doorAhead = false;
+	if (sense.alive && g_engfuncs.pfnTraceHull) {
+		Vec3 fwd = AngleVectors(sense.viewPitch, sense.viewYaw);
+		Vec3 from = sense.pos + Vec3(0, 0, 36);
+		Vec3 to = from + fwd * 84.0f;
+		float fa[3], fb[3];
+		ToArr(from, fa);
+		ToArr(to, fb);
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceHull(fa, fb, TRUE, 1, ent, &tr);
+		edict_t *hit = tr.pHit;
+		if (tr.flFraction < 1.0f && hit && !hit->free) {
+			const char *cn = Sz(hit->v.classname);
+			if (StrContainsCI(cn, "door") || StrContainsCI(cn, "gate")) {
+				sense.doorAhead = true;
+				sense.doorPos = ToVec(tr.vecEndPos);
+			}
+		}
+	}
 
 	// Noises (fresh firing reports near us).
 	sense.noiseCount = 0;

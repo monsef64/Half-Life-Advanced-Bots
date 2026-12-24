@@ -84,10 +84,13 @@ struct BotSense {
 	int lastDamager;            // client index, -1 if unknown
 	bool gargActive;            // a gargantua is up (adapter-filled)
 	Vec3 gargPos;               // its last known position
+	bool doorAhead;             // closed door/gate in our face (adapter-filled)
+	Vec3 doorPos;               // its hit point
 	BotSense() : now(0), frameDt(0.01f), health(100), armor(0), weaponsMask(0),
 		currentWeapon(WID_NONE), alive(false), onGround(false), ducked(false),
 		inWater(false), viewPitch(0), viewYaw(0), enemyCount(0), noiseCount(0),
-		lastDamageTime(-1000.0f), lastDamager(-1), gargActive(false), gargPos()
+		lastDamageTime(-1000.0f), lastDamager(-1), gargActive(false), gargPos(),
+		doorAhead(false), doorPos()
 	{
 		memset(ammoGained, 0, sizeof(ammoGained));
 	}
@@ -226,6 +229,8 @@ private:
 	Vec3 m_stuckRefPos;
 	float m_stuckTimer;
 	int m_unstuckPhase;     // 0 none, 1 jump-left, 2 jump-right, 3 back+turn
+	float m_doorWaitUntil;    // door interaction deadline (0 = inactive)
+	float m_doorNextPulseAt;  // next +use pulse while waiting at a door
 	float m_unstuckUntil;
 	float m_unstuckCooldown;
 	float m_yawScanPhase;
