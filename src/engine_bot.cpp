@@ -199,17 +199,23 @@ struct EngineState {
 	Vec<NoiseEvent> noises;
 	Vec<ThrownProp> thrownProps; // cosmetic crowbar-toss props
 	bool prevFiring[64];
+	bool prevAttack2[64]; // human crowbar-toss edge detection
+	float nextPlayerThrowAt[64];
+	float mapActivatedAt;
+	int rememberedBotCount; // bots present at last deactivation (restart restore)
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
-		  firstBloodDone(false)
+		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
 		addonDir[sizeof(addonDir) - 1] = 0;
 		mapName[0] = 0;
 		memset(prevFiring, 0, sizeof(prevFiring));
+		memset(prevAttack2, 0, sizeof(prevAttack2));
+		memset(nextPlayerThrowAt, 0, sizeof(nextPlayerThrowAt));
 	}
 };
 
@@ -1369,6 +1375,11 @@ void ManagerTick(float now)
 	}
 	if (!g_state.mapActive) return;
 
+	// One-shot restart restore: once the remembered crowd is back,
+	// forget it so manual kicks stick afterwards.
+	if (g_state.rememberedBotCount > 0 && bots >= g_state.rememberedBotCount)
+		g_state.rememberedBotCount = 0;
+
 	int humans = CountClients(false);
 	int wantBots;
 	if (cfg.quota >= 0)
@@ -1376,7 +1387,9 @@ void ManagerTick(float now)
 	else if (cfg.autofill)
 		wantBots = cfg.maxBots;
 	else
-		wantBots = bots;
+		// Manual mode: maintain the current count, restoring the
+		// pre-restart crowd first (see OnServerDeactivate).
+		wantBots = bots > g_state.rememberedBotCount ? bots : g_state.rememberedBotCount;
 	wantBots = ClampInt(wantBots, 0, cfg.maxBots);
 	if (wantBots < cfg.minBots) wantBots = cfg.minBots;
 	g_state.maxClients = CurrentMaxClients();
@@ -1384,7 +1397,13 @@ void ManagerTick(float now)
 	if (wantBots > slotCap) wantBots = slotCap < 0 ? 0 : slotCap;
 
 	if (bots < wantBots) {
-		if (now >= g_state.nextJoinAt && (g_state.navReady || !cfg.navAutobuild)) {
+		// Nav gate, with a restart failsafe: if the nav build failed
+		// (or is somehow still not ready 15s into the map), let bots
+		// join anyway - they direct-steer without a graph - instead
+		// of leaving the restarted server permanently botless.
+		bool navGate = g_state.navReady || !cfg.navAutobuild ||
+			now - g_state.mapActivatedAt > 15.0f;
+		if (now >= g_state.nextJoinAt && navGate) {
 			if (AddBot(-1.0f))
 				g_state.nextJoinAt = now + cfg.joinDelay;
 			else
@@ -1612,6 +1631,8 @@ void ClearAllRecords()
 	g_state.noises.Free();
 	g_state.thrownProps.Clear();
 	memset(g_state.prevFiring, 0, sizeof(g_state.prevFiring));
+	memset(g_state.prevAttack2, 0, sizeof(g_state.prevAttack2));
+	memset(g_state.nextPlayerThrowAt, 0, sizeof(g_state.nextPlayerThrowAt));
 }
 
 } // namespace
@@ -1679,12 +1700,16 @@ void OnServerActivate(int edictCount, int maxClients)
 	g_state.firstBloodDone = false;
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
+	g_state.mapActivatedAt = gpGlobals->time;
 	g_state.nextJoinAt = gpGlobals->time + g_state.cfg.joinDelay * 1.5f;
 	BuildCurrentMapNav(false);
 }
 
 void OnServerDeactivate()
 {
+	// Remember how many bots were here so the next map/restart can
+	// bring the same crowd back (manual mode included).
+	g_state.rememberedBotCount = CountClients(true);
 	ClearAllRecords();
 	g_state.mapActive = false;
 	g_state.navReady = false;
@@ -1873,9 +1898,23 @@ void OnPlayerPreThink(edict_t *ent)
 	int index = EntIndex(ent);
 	if (index < 1 || index >= 64) return;
 	BotRecord *rec = g_bots[index];
-	if (!rec || rec->ent != ent) return;
-	if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
-	MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
+	if (rec && rec->ent == ent) {
+		if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
+		MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
+		return;
+	}
+	// Human player: right-clicking with the crowbar out tosses a
+	// crowbar too (same gag as the bots, on press edge, 1.5s cooldown).
+	bool atk2 = (ent->v.button & 0x0800) != 0; // IN_ATTACK2
+	bool pressed = atk2 && !g_state.prevAttack2[index];
+	g_state.prevAttack2[index] = atk2;
+	if (!pressed || !g_state.cfg.crowbarThrow) return;
+	if (!ClientAlive(&ent->v)) return;
+	if (WidFromViewModel(Sz(ent->v.viewmodel)) != WID_CROWBAR) return;
+	float now = gpGlobals ? gpGlobals->time : 0.0f;
+	if (now < g_state.nextPlayerThrowAt[index]) return;
+	g_state.nextPlayerThrowAt[index] = now + 1.5f;
+	TossCrowbarProp(ent);
 }
 
 void OnStartFrame()

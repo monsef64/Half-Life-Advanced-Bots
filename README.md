@@ -169,7 +169,7 @@ All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
 | `hlab_join_delay` | `2.5` | Seconds between bot joins (natural staggered entry). |
 | `hlab_reserve` | `2` | Slots always kept free for human players. |
 | `hlab_chat` | `1` | Bot chat lines on/off. |
-| `hlab_crowbar_throw` | `1` | Idle crowbar bots occasionally right-click and toss a spinning crowbar. |
+| `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. |
 | `hlab_nav_autobuild` | `1` | Auto-build the navgraph on first map load. `0` = use `hlab_nav_rebuild`. |
 | `hlab_autocfg` | `1` | Execute `addons/hlab/hlab.cfg` once at startup. |
 | `hlab_debug` | `0` | Verbose logging (joins, nav builds, skill changes). |
