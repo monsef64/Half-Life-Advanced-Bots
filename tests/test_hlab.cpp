@@ -615,114 +615,6 @@ static void TestBrainEmptyWeaponSwitch()
 	}
 }
 
-static void TestBrainGarg()
-{
-	NavGraph graph = MakeGridGraph(12, 12, 100.0f);
-	FakeWorld world;
-	world.graph = &graph;
-
-	{
-		// Gargantua active but unseen: bot should head-hunt its
-		// last known position instead of exploring/camping.
-		Bot bot;
-		Rng prng(31);
-		bot.Init(1, "GargHunter", 50.0f, prng);
-		for (int frame = 0; frame < 40; frame++) {
-			BotSense s;
-			FillBaseSense(s, frame * 0.05f, Vec3(500, 500, 36));
-			s.gargActive = true;
-			s.gargPos = Vec3(950, 500, 36);
-			BotCmd cmd;
-			bot.Think(s, world, cmd);
-		}
-		CHECK(bot.Goal() == GOAL_HUNT, "bot hunts gargantua position when active");
-	}
-
-	{
-		// Gargantua visible BEHIND the bot (outside FOV): index 0 is
-		// FOV-exempt, so the bot turns and engages it anyway.  The
-		// bot carries an RPG - bullet guns are filtered out while
-		// a gargantua is up (see third block).
-		Bot bot;
-		Rng prng(32);
-		bot.Init(1, "GargTurner", 50.0f, prng);
-		bool fired = false;
-		float yawErrAtFire = 1e9f;
-		for (int frame = 0; frame < 160; frame++) {
-			BotSense s;
-			FillBaseSense(s, frame * 0.05f, Vec3(1000, 500, 36));
-			s.weaponsMask = (1 << WID_CROWBAR) | (1 << WID_RPG);
-			s.currentWeapon = WID_RPG;
-			s.viewYaw = 0.0f; // facing +X; gargantua is at -X (behind)
-			s.gargActive = true;
-			s.gargPos = Vec3(100, 500, 36);
-			EnemySense &e = s.enemies[0];
-			e.index = 0;
-			e.alive = true;
-			e.visible = true;
-			e.pos = Vec3(100, 500, 36);
-			e.eyePos = Vec3(100, 500, 140);
-			e.velocity = Vec3(0, 0, 0);
-			e.dist = 900.0f;
-			e.health = 900;
-			e.weapon = WID_NONE;
-			e.firing = false;
-			s.enemyCount = 1;
-			BotCmd cmd;
-			bot.Think(s, world, cmd);
-			if ((cmd.buttons & IN_ATTACK) && !fired) {
-				fired = true;
-				yawErrAtFire = fabsf(AngleDiff(180.0f, cmd.viewAngles.y));
-			}
-		}
-		CHECK(fired, "bot turns and fires at gargantua behind it");
-		CHECK(yawErrAtFire < 30.0f, "bot is facing gargantua when firing");
-	}
-
-	{
-		// Only bullet guns vs a gargantua: the bot must not keep
-		// shooting (99% resist in the game DLL).  The brain
-		// filters to garg-effective weapons, leaving the crowbar.
-		Bot bot;
-		Rng prng(33);
-		bot.Init(1, "GargBullet", 50.0f, prng);
-		bool switchedToCrowbar = false;
-		bool firedMp5Late = false;
-		int currentWeapon = WID_MP5; // mimic the game applying switches
-		for (int frame = 0; frame < 160; frame++) {
-			BotSense s;
-			FillBaseSense(s, frame * 0.05f, Vec3(500, 500, 36));
-			s.currentWeapon = currentWeapon;
-			s.viewYaw = 0.0f;
-			s.gargActive = true;
-			s.gargPos = Vec3(900, 500, 36);
-			EnemySense &e = s.enemies[0];
-			e.index = 0;
-			e.alive = true;
-			e.visible = true;
-			e.pos = Vec3(900, 500, 36);
-			e.eyePos = Vec3(900, 500, 150);
-			e.velocity = Vec3(0, 0, 0);
-			e.dist = 400.0f;
-			e.health = 900;
-			e.weapon = WID_NONE;
-			e.firing = false;
-			s.enemyCount = 1;
-			BotCmd cmd;
-			bot.Think(s, world, cmd);
-			if (cmd.weaponCmd[0] && StrEqual(cmd.weaponCmd, "weapon_crowbar")) {
-				switchedToCrowbar = true;
-				currentWeapon = WID_CROWBAR;
-			}
-			if (frame > 15 && (cmd.buttons & IN_ATTACK) &&
-			    currentWeapon == WID_MP5)
-				firedMp5Late = true;
-		}
-		CHECK(switchedToCrowbar, "bot abandons bullet gun vs gargantua");
-		CHECK(!firedMp5Late, "bot stops wasting bullets on gargantua");
-	}
-}
-
 static void TestBrainDoors()
 {
 	NavGraph graph = MakeGridGraph(12, 12, 100.0f);
@@ -871,7 +763,6 @@ int main()
 	TestNavBuilder();
 	TestBrainCombat();
 	TestBrainEmptyWeaponSwitch();
-	TestBrainGarg();
 	TestBrainDoors();
 	TestBrainGoals();
 	printf("%d checks, %d failures\n", g_checks, g_failures);

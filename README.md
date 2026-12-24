@@ -136,7 +136,6 @@ All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
 | `hlab_reserve` | `2` | Slots always kept free for human players. |
 | `hlab_chat` | `1` | Bot chat lines on/off. |
 | `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. Thrown crowbars fly straight along the aim and damage on contact; a lethal hit is credited to the thrower. |
-| `hlab_gargantua` | `1` | Gargantua event (on by default): a gargantua spawns on every map start at the helicopter/nuke anchor; set `0` for manual `hlab_garg` spawning only. While it lives, bots ignore each other and hunt it; the gargantua chases and attacks everyone. Like vanilla, bullets barely scratch it (99% resist) - RPGs, gauss/egon and explosives hurt; bots prefer those weapons while it's up. |
 | `hlab_nav_autobuild` | `1` | Auto-build the navgraph on first map load. `0` = use `hlab_nav_rebuild`. |
 | `hlab_autocfg` | `1` | Execute `addons/hlab/hlab.cfg` once at startup. |
 | `hlab_debug` | `0` | Verbose logging (joins, nav builds, skill changes). |
@@ -165,8 +164,7 @@ hlab_join_delay 1.5
 | `hlab_nav_info` | Navgraph statistics for the current map. |
 | `hlab_nav_rebuild` | Rebuild the navgraph for the current map from scratch. |
 | `hlab_reload` | Re-exec `hlab.cfg`, reload names/chat banks. |
-| `hlab_garg` | Spawn a gargantua at the map's helicopter/nuke anchor (crossfire's pad), validated onto a real walkable floor with headroom. Bots abandon each other and hunt it until it dies. |
-| `get_pos <playername\|slot\|gargantua>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. `get_pos gargantua` reports the boss. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
+| `get_pos <playername\|slot>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
 
 In-game, players can type `hlab_status` / `hlab_help` in their console
 for a short bot summary, and `get_pos <playername|slot>` (or just

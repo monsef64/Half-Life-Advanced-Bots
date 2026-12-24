@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24i"
+#define HLAB_BUILD_STAMP "2026-12-24j"
 
 namespace {
 
@@ -70,11 +70,10 @@ struct Config {
 	bool navAutobuild;
 	bool autocfg;
 	bool crowbarThrow;
-	bool gargantua; // keep a gargantua up (auto-spawn when 1)
 	Config()
 		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
 		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
-		  navAutobuild(true), autocfg(true), crowbarThrow(true), gargantua(true) {}
+		  navAutobuild(true), autocfg(true), crowbarThrow(true) {}
 };
 
 struct CvarDef {
@@ -87,7 +86,6 @@ const CvarDef kCvarDefs[] = {
 	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
 	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
 	{ "hlab_autocfg", "1" },    { "hlab_crowbar_throw", "1" },
-	{ "hlab_gargantua", "1" },
 };
 const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
 cvar_t g_cvarStorage[20];
@@ -211,27 +209,11 @@ struct EngineState {
 	float nextPlayerThrowAt[64];
 	float mapActivatedAt;
 	int rememberedBotCount; // bots present at last deactivation (restart restore)
-	edict_t *gargEnt;            // live gargantua, NULL when none
-	float nextGargCheckAt;       // spawn/enemy-refresh throttle
-	bool bossAssetsPrecached;    // garg assets precached this map
-	bool gargQueued;             // spawn requested before precache; retry each map
-	float gargSpawnAt;
-	int gargRespawns;            // auto-spawns this map (capped: edict pool)
-	float gargDiedAt;            // last death time (respawn cooldown)
-	edict_t *gargCorpse;         // dead gargantua awaiting edict reap
-	float gargCorpseRemoveAt;
-	Vec3 gargSpawnPos;           // where the live gargantua was spawned
-	float gargBornAt;            // spawn time (settle re-ground check)
-	bool gargSettled;            // settle check already done
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
-		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
-		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false),
-		  gargQueued(false), gargSpawnAt(0.0f), gargRespawns(0),
-		  gargDiedAt(-1000.0f), gargCorpse(NULL), gargCorpseRemoveAt(0.0f),
-		  gargSpawnPos(), gargBornAt(0.0f), gargSettled(true)
+		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -276,7 +258,6 @@ void ReadCvars()
 	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
 	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
 	c.crowbarThrow = CvarFloat("hlab_crowbar_throw", 1.0f) != 0.0f;
-	c.gargantua = CvarFloat("hlab_gargantua", 1.0f) != 0.0f;
 }
 
 float EffectiveSkill()
@@ -1218,8 +1199,6 @@ void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
 	}
 }
 
-bool GargantuaAlive(); // defined with the gargantua helpers below
-bool SpawnGargantuaEvent();
 
 void BuildSense(BotRecord &rec, BotSense &sense)
 {
@@ -1253,40 +1232,7 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 	sense.enemyCount = 0;
 	float myEyeArr[3];
 	ToArr(sense.eyePos, myEyeArr);
-	// Gargantua event: while one is up, players are NOT targets at
-	// all.  Everyone ignores each other and goes for the gargantua,
-	// reported in slot 0 (the brain treats index 0 as FOV-exempt).
-	bool gargUp = GargantuaAlive();
-	if (gargUp) {
-		sense.gargActive = true;
-		sense.gargPos = ToVec(g_state.gargEnt->v.origin);
-		EnemySense &ge = sense.enemies[0];
-		ge = EnemySense();
-		ge.index = 0;
-		ge.pos = sense.gargPos;
-		ge.eyePos = sense.gargPos + Vec3(0, 0, 100);
-		ge.velocity = ToVec(g_state.gargEnt->v.velocity);
-		ge.alive = true;
-		ge.health = g_state.gargEnt->v.health;
-		ge.weapon = WID_NONE;
-		ge.firing = false;
-		ge.dist = Distance(sense.eyePos, ge.eyePos);
-		ge.visible = false;
-		if (ge.dist <= 4200.0f) {
-			if (sense.now >= rec.losNext[0]) {
-				float theirEye[3];
-				ToArr(ge.eyePos, theirEye);
-				TraceResult tr;
-				memset(&tr, 0, sizeof(tr));
-				g_engfuncs.pfnTraceLine(myEyeArr, theirEye, TRUE, ent, &tr);
-				rec.losCache[0] = tr.flFraction >= 0.99f;
-				rec.losNext[0] = sense.now + 0.1f;
-			}
-			ge.visible = rec.losCache[0];
-		}
-		sense.enemyCount = 1;
-	}
-	for (int i = 1; !gargUp && i <= g_state.maxClients && i < 64 && sense.enemyCount < 16; i++) {
+	for (int i = 1; i <= g_state.maxClients && i < 64 && sense.enemyCount < 16; i++) {
 		if (i == rec.index) continue;
 		edict_t *e = ClientEnt(i);
 		if (!GlobalIsClient(e, i)) continue;
@@ -1653,25 +1599,6 @@ void CmdKillBots()
 	Log("hlab_killbots: kicked %d bot(s).", n);
 }
 
-bool ArgIsGargantua(const char *arg)
-{
-	return StrEqualCI(arg, "gargantua") || StrEqualCI(arg, "garg") ||
-	       StrEqualCI(arg, "boss");
-}
-
-bool FormatGargPos(char *buf, int bufSize)
-{
-	if (!GargantuaAlive() || !g_state.gargEnt) return false;
-	edict_t *g = g_state.gargEnt;
-	Format(buf, bufSize,
-		"\"gargantua\" slot %d [monster, %s] origin (%.1f, %.1f, %.1f) angles (%.1f, %.1f, %.1f) health %.0f",
-		EntIndex(g), g->v.health > 0.0f ? "alive" : "dead",
-		g->v.origin[0], g->v.origin[1], g->v.origin[2],
-		g->v.v_angle[0], g->v.v_angle[1], g->v.v_angle[2],
-		g->v.health);
-	return true;
-}
-
 void CmdGetPos()
 {
 	char arg[64];
@@ -1679,15 +1606,7 @@ void CmdGetPos()
 	if (g_engfuncs.pfnCmd_Argc() > 1)
 		StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
 	if (!arg[0]) {
-		Log("get_pos: usage: get_pos <playername|slot|gargantua>  (quote names with spaces)");
-		return;
-	}
-	if (ArgIsGargantua(arg)) {
-		char buf[384];
-		if (FormatGargPos(buf, (int)sizeof(buf)))
-			Log("get_pos: %s", buf);
-		else
-			Log("get_pos: no gargantua is up.");
+		Log("get_pos: usage: get_pos <playername|slot>  (quote names with spaces)");
 		return;
 	}
 	int index = 0;
@@ -1716,10 +1635,7 @@ void CmdStatus()
 	Log("map=%s nav=%s bots=%d humans=%d",
 		g_state.mapName, g_state.navReady ? "ready" : "NOT READY",
 		CountClients(true), CountClients(false));
-	Log("gargantua=%s (auto=%d) garg.mdl=%d crowbar_throw=%d build=%s",
-		GargantuaAlive() ? "UP" : "off", cfg.gargantua ? 1 : 0,
-		g_engfuncs.pfnModelIndex ? g_engfuncs.pfnModelIndex("models/garg.mdl") : -1,
-		cfg.crowbarThrow ? 1 : 0, HLAB_BUILD_STAMP);
+	Log("crowbar_throw=%d build=%s", cfg.crowbarThrow ? 1 : 0, HLAB_BUILD_STAMP);
 	for (int i = 1; i < 64; i++) {
 		BotRecord *rec = g_bots[i];
 		if (!rec) continue;
@@ -1785,29 +1701,14 @@ void CmdBotSkill()
 }
 
 
-// ------------------------------------------------- gargantua + crowbar damage
-// A live gargantua (spawned by hlab_garg / hlab_gargantua 1) flips
-// the whole server into boss mode: BuildSense withholds every other
-// player and puts the gargantua in enemy slot 0, so bots ignore each
-// other and converge on it.  Thrown crowbars hurt for real: players
-// via direct health + the game's own ClientKill (kill credited to
-// the thrower), the gargantua via a point env_explosion (the only
-// plugin-reachable route into the monster's TakeDamage/Killed).
-
-// OnEntitySpawnPrecache lives in the outer hlab namespace below
-// (the glue files call it; internal linkage would break the link).
-
-bool GargantuaAlive()
-{
-	edict_t *g = g_state.gargEnt;
-	return g && !g->free && g->v.health > 0.0f;
-}
+// ------------------------------------------------------- thrown crowbars
+// Thrown crowbars hurt for real: players via direct health + the
+// game's own ClientKill (kill credited to the thrower).
 
 bool PointInExpandedBox(const Vec3 &p, edict_t *e, float pad)
 {
 	if (!e || e->free) return false;
-	// Prefer the engine-maintained world AABB (the gargantua's
-	// collision box is +-80 x 214, much bigger than its hull).
+	// Prefer the engine-maintained world AABB when available.
 	Vec3 amn = ToVec(e->v.absmin);
 	Vec3 amx = ToVec(e->v.absmax);
 	if (amx.x > amn.x && amx.y > amn.y && amx.z > amn.z) {
@@ -1845,411 +1746,6 @@ void DamagePlayerByCrowbar(edict_t *target, edict_t *owner, int dmg)
 	}
 }
 
-// env_explosion with a small radius, owner-attributed.  Used for
-// crowbar hits on the gargantua (monster TakeDamage/Killed).
-void ExplodeAtForDamage(const Vec3 &pos, edict_t *owner, int magnitude)
-{
-	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString ||
-	    !pfnOrigSpawn || !pfnOrigKeyValue || !pfnOrigUse) return;
-	edict_t *boom = g_engfuncs.pfnCreateNamedEntity(
-		g_engfuncs.pfnAllocString("env_explosion"));
-	if (!boom || boom->free) return;
-	float o[3];
-	ToArr(pos, o);
-	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(boom, o);
-	else memcpy(boom->v.origin, o, sizeof(o));
-	char buf[16];
-	sprintf(buf, "%d", magnitude);
-	KeyValueData kvd;
-	memset(&kvd, 0, sizeof(kvd));
-	kvd.szClassName = "env_explosion";
-	kvd.szKeyName = "iMagnitude";
-	kvd.szValue = buf;
-	pfnOrigKeyValue(boom, &kvd);
-	pfnOrigSpawn(boom);
-	boom->v.owner = owner;
-	pfnOrigUse(boom, owner); // detonates and removes itself
-}
-
-edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
-{
-	// Ground truth: is models/garg.mdl actually in the precache
-	// table?  CGargantua::Spawn precaches it internally - calling
-	// Spawn for a not-yet-precached model at runtime is a fatal
-	// Host_Error, while an already-precached one returns fine.
-	// (Our own precache flag is only a hint; this check is fact.)
-	int gargModel = g_engfuncs.pfnModelIndex
-		? g_engfuncs.pfnModelIndex("models/garg.mdl") : 0;
-	if (gargModel <= 0) {
-		g_state.gargQueued = true;
-		Log("hlab_garg: models/garg.mdl NOT precached (our flag=%d). "
-		    "Refusing to spawn now (would crash); queued - will spawn "
-		    "automatically at the next map load once precached.",
-		    g_state.bossAssetsPrecached ? 1 : 0);
-		return NULL;
-	}
-	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString || !pfnOrigSpawn) {
-		Log("hlab_garg: missing engine/game entry points "
-		    "(CreateNamedEntity=%d AllocString=%d Spawn=%d).",
-		    g_engfuncs.pfnCreateNamedEntity ? 1 : 0,
-		    g_engfuncs.pfnAllocString ? 1 : 0,
-		    pfnOrigSpawn ? 1 : 0);
-		return NULL;
-	}
-	edict_t *g = g_engfuncs.pfnCreateNamedEntity(
-		g_engfuncs.pfnAllocString("monster_gargantua"));
-	if (!g || g->free) {
-		Log("hlab_garg: pfnCreateNamedEntity(monster_gargantua) failed.");
-		return NULL;
-	}
-	Log("hlab_garg: created gargantua edict %d (garg.mdl index %d), spawning...",
-	    EntIndex(g), gargModel);
-	float o[3];
-	ToArr(pos, o);
-	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
-	else memcpy(g->v.origin, o, sizeof(o));
-	g->v.angles[0] = 0.0f;
-	g->v.angles[1] = yaw;
-	g->v.angles[2] = 0.0f;
-	// Some engines spawn inside CreateNamedEntity itself; only
-	// dispatch Spawn if that has not happened (a second Spawn
-	// would leak the eye-glow sprite edict on every spawn).
-	if (g->v.modelindex > 0 && g->v.health > 0.0f) {
-		Log("hlab_garg: engine auto-spawned it (modelindex %d); skipping extra Spawn.", g->v.modelindex);
-	} else {
-		pfnOrigSpawn(g); // DispatchSpawn -> CGargantua::Spawn()
-	}
-	g->v.health = 900.0f;
-	g->v.max_health = 900.0f;
-	Log("hlab_garg: spawned '%s' modelindex=%d at (%.1f, %.1f, %.1f)",
-	    Sz(g->v.classname), g->v.modelindex,
-	    g->v.origin[0], g->v.origin[1], g->v.origin[2]);
-	// Snap to the requested spot in case Spawn repositioned it.
-	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
-	else memcpy(g->v.origin, o, sizeof(o));
-	return g;
-}
-
-// ---- gargantua placement ---------------------------------------
-// Candidate anchors (heli/apache/nuke entities, env_explosion spots,
-// mortar func_tanks, player spawns, living players) are collected,
-// each is ground-validated, scored, and the best floor wins: a real
-// surface within a sane drop, headroom for the 214-unit tall
-// collision box, and - when the navgraph is ready - near a walkable
-// nav node (whose exact floor position is then used).  This stops
-// the boss spawning embedded in a brush (invisible/stuck) or
-// floating over the wrong level.
-
-bool PointBlockedAt(const Vec3 &p)
-{
-	if (!g_engfuncs.pfnPointContents) return false;
-	float a[3];
-	ToArr(p, a);
-	int c = g_engfuncs.pfnPointContents(a);
-	return c == CONTENTS_SOLID || c == CONTENTS_SKY;
-}
-
-// Validate + snap an anchor onto a floor.  False when no trustworthy
-// floor exists near the anchor (no hit, surface too far below, or
-// no headroom for a 214-tall monster).
-bool TryGroundPos(const Vec3 &pos, Vec3 &outGround)
-{
-	if (!g_engfuncs.pfnTraceLine) {
-		outGround = pos;
-		return !PointBlockedAt(pos + Vec3(0, 0, 110));
-	}
-	Vec3 top = pos;
-	top.z += 400.0f;
-	// Escape solid brush upward if the start point is buried.
-	if (g_engfuncs.pfnPointContents) {
-		float p[3];
-		ToArr(top, p);
-		int guard = 0;
-		while (g_engfuncs.pfnPointContents(p) == CONTENTS_SOLID && guard++ < 40) {
-			top.z += 16.0f;
-			ToArr(top, p);
-		}
-	}
-	Vec3 bot = pos;
-	bot.z -= 1024.0f;
-	float a[3], b[3];
-	ToArr(top, a);
-	ToArr(bot, b);
-	TraceResult tr;
-	memset(&tr, 0, sizeof(tr));
-	g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
-	if (tr.fStartSolid || tr.flFraction >= 1.0f) return false;
-	Vec3 hit = ToVec(tr.vecEndPos);
-	if (pos.z - hit.z > 1024.0f) return false; // floor far below anchor: wrong level
-	hit.z += 2.0f;
-	// Headroom for the gargantua box (214 tall) + not embedded.
-	if (PointBlockedAt(hit + Vec3(0, 0, 108))) return false;
-	if (PointBlockedAt(hit + Vec3(0, 0, 213))) return false;
-	outGround = hit;
-	return true;
-}
-
-struct GargCandidate {
-	Vec3 pos;
-	float yaw;
-	int rank; // 0 heli < 1 explosion < 2 tank < 3 spawn centroid < 4 spawn < 5 player
-	char desc[72];
-	GargCandidate() : yaw(0.0f), rank(9) { desc[0] = 0; }
-};
-
-bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw, char *desc, int descLen)
-{
-	if (desc && descLen > 0) desc[0] = 0;
-	outPos = Vec3(0, 0, 0);
-	outYaw = 0.0f;
-	int total = g_engfuncs.pfnNumberOfEntities ? g_engfuncs.pfnNumberOfEntities()
-	                                           : g_state.edictCount;
-	if (total <= 0 || !g_engfuncs.pfnPEntityOfEntIndex) return false;
-	GargCandidate cands[160];
-	int candCount = 0;
-	Vec3 spawnSum(0, 0, 0);
-	int spawnCount = 0;
-	for (int i = 1; i <= total; i++) {
-		edict_t *e = g_engfuncs.pfnPEntityOfEntIndex(i);
-		if (!e || e->free) continue;
-		const char *cn = Sz(e->v.classname);
-		const char *tn = Sz(e->v.targetname);
-		bool isSpawn = StrContainsCI(cn, "info_player_start") ||
-		               StrContainsCI(cn, "info_player_deathmatch") ||
-		               StrContainsCI(cn, "info_player_teamplay");
-		if (isSpawn) {
-			Vec3 p = ToVec(e->v.origin);
-			spawnSum.x += p.x; spawnSum.y += p.y; spawnSum.z += p.z;
-			spawnCount++;
-		}
-		if (candCount >= 160) continue;
-		GargCandidate &c = cands[candCount];
-		if (StrContainsCI(cn, "apache") || StrContainsCI(cn, "heli") ||
-		    StrContainsCI(tn, "heli") || StrContainsCI(cn, "nuke") ||
-		    StrContainsCI(tn, "nuke")) {
-			c.pos = ToVec(e->v.origin);
-			c.yaw = e->v.angles[1];
-			c.rank = 0;
-			if (desc) snprintf(c.desc, sizeof(c.desc), "%s '%s'", cn, tn);
-			else snprintf(c.desc, sizeof(c.desc), "%s", cn);
-			candCount++;
-		} else if (StrContainsCI(cn, "env_explosion")) {
-			c.pos = ToVec(e->v.origin);
-			c.rank = 1;
-			snprintf(c.desc, sizeof(c.desc), "env_explosion '%s'", tn);
-			candCount++;
-		} else if (StrContainsCI(cn, "func_tank")) {
-			c.pos = ToVec(e->v.origin);
-			c.rank = 2;
-			snprintf(c.desc, sizeof(c.desc), "func_tank '%s'", tn);
-			candCount++;
-		} else if (isSpawn) {
-			c.pos = ToVec(e->v.origin);
-			c.rank = 4;
-			snprintf(c.desc, sizeof(c.desc), "player spawn");
-			candCount++;
-		}
-	}
-	Vec3 centroid = spawnCount > 0 ? spawnSum * (1.0f / (float)spawnCount)
-	                               : Vec3(0, 0, 0);
-	if (spawnCount > 0 && candCount < 160) {
-		GargCandidate &c = cands[candCount++];
-		c.pos = centroid;
-		c.rank = 3;
-		snprintf(c.desc, sizeof(c.desc), "player-spawn centroid");
-	}
-	for (int i = 1; i <= g_state.maxClients && i < 64 && candCount < 160; i++) {
-		edict_t *e = ClientEnt(i);
-		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
-		GargCandidate &c = cands[candCount++];
-		c.pos = ToVec(e->v.origin);
-		c.rank = 5;
-		char nm[64];
-		ClientName(e, nm, (int)sizeof(nm));
-		snprintf(c.desc, sizeof(c.desc), "living player '%s'", nm[0] ? nm : "?");
-	}
-	if (candCount == 0) return false;
-
-	bool navReady = g_state.navReady && !g_state.graph.Empty();
-	bool haveBest = false;
-	float bestScore = 1e18f;
-	Vec3 bestPos(0, 0, 0);
-	float bestYaw = 0.0f;
-	char bestDesc[128];
-	bestDesc[0] = 0;
-	for (int k = 0; k < candCount; k++) {
-		GargCandidate &c = cands[k];
-		if (c.rank != 0) {
-			Vec3 d = centroid - c.pos;
-			if (LengthSquared(d) > 1.0f)
-				c.yaw = atan2f(d.y, d.x) * 57.29578f;
-		}
-		Vec3 snapped;
-		if (!TryGroundPos(c.pos, snapped)) continue;
-		float drop = c.pos.z - snapped.z;
-		if (drop < 0.0f) drop = 0.0f;
-		float score;
-		Vec3 finalPos = snapped;
-		if (navReady) {
-			int node = g_state.graph.NearestNode(snapped, 768.0f);
-			if (node >= 0) {
-				float nd = Distance(snapped, g_state.graph.Node(node).pos);
-				score = nd + (float)c.rank * 150.0f + drop * 0.05f;
-				if (nd <= 256.0f)
-					finalPos = g_state.graph.Node(node).pos; // exact walkable floor
-			} else {
-				score = 100000.0f + (float)c.rank * 150.0f + drop * 0.05f;
-			}
-		} else {
-			score = (float)c.rank * 150.0f + drop * 0.25f +
-			        Distance(snapped, centroid) * 0.02f;
-		}
-		if (!haveBest || score < bestScore) {
-			haveBest = true;
-			bestScore = score;
-			bestPos = finalPos;
-			bestYaw = c.yaw;
-			snprintf(bestDesc, sizeof(bestDesc), "%s at (%.1f, %.1f, %.1f)",
-			         c.desc, c.pos.x, c.pos.y, c.pos.z);
-		}
-	}
-	if (!haveBest) return false;
-	outPos = bestPos;
-	outYaw = bestYaw;
-	if (desc) snprintf(desc, descLen, "%s (score %.0f)", bestDesc, bestScore);
-	return true;
-}
-
-bool SpawnGargantuaEvent()
-{
-	if (GargantuaAlive()) return true;
-	Vec3 pos;
-	float yaw = 0.0f;
-	char desc[160];
-	desc[0] = 0;
-	if (!FindGargantuaAnchor(pos, yaw, desc, (int)sizeof(desc))) {
-		Log("hlab_garg: no validated spawn floor found on this map "
-		    "(every anchor failed ground/headroom checks).");
-		return false;
-	}
-	Log("hlab_garg: anchor %s -> spawn at (%.1f, %.1f, %.1f)",
-	    desc, pos.x, pos.y, pos.z);
-	edict_t *g = SpawnGargantuaAt(pos, yaw);
-	if (!g) {
-		Log("hlab_garg: monster_gargantua spawn failed (see earlier lines).");
-		return false;
-	}
-	g_state.gargEnt = g;
-	g_state.gargQueued = false;
-	g_state.nextGargCheckAt = 0.0f;
-	g_state.gargSpawnPos = pos;
-	g_state.gargBornAt = gpGlobals ? gpGlobals->time : 0.0f;
-	g_state.gargSettled = false;
-	Log("A GARGANTUA has appeared at the helicopter pad! Everyone get it!");
-	return true;
-}
-
-float WrapAngle180(float a)
-{
-	while (a > 180.0f) a -= 360.0f;
-	while (a < -180.0f) a += 360.0f;
-	return a;
-}
-
-void UpdateGargantua(float now)
-{
-	edict_t *g = g_state.gargEnt;
-	if (g && (g->free || g->v.health <= 0.0f)) {
-		if (!g->free) {
-			Log("The gargantua is down!");
-			g_state.gargCorpse = g;
-			g_state.gargCorpseRemoveAt = now + 25.0f;
-			g_state.gargDiedAt = now;
-		}
-		g_state.gargEnt = NULL;
-		g = NULL;
-	}
-	// Reap the corpse edict once its death animation is done so
-	// repeated auto-respawns cannot exhaust the edict pool
-	// (ED_Alloc: no free edicts).
-	if (g_state.gargCorpse && now >= g_state.gargCorpseRemoveAt) {
-		if (!g_state.gargCorpse->free && g_engfuncs.pfnRemoveEntity)
-			g_engfuncs.pfnRemoveEntity(g_state.gargCorpse);
-		g_state.gargCorpse = NULL;
-	}
-	// Settle check shortly after spawn: if he ended up embedded in
-	// brush or fell a long way through the placement point, put him
-	// on the validated floor under his current position.
-	if (g && !g_state.gargSettled && now >= g_state.gargBornAt + 0.75f) {
-		g_state.gargSettled = true;
-		Vec3 cur = ToVec(g->v.origin);
-		float fell = g_state.gargSpawnPos.z - cur.z;
-		bool trapped = PointBlockedAt(cur + Vec3(0, 0, 108));
-		if (trapped || fell > 160.0f) {
-			Vec3 fix;
-			if (TryGroundPos(cur, fix)) {
-				float o[3];
-				ToArr(fix, o);
-				if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
-				else memcpy(g->v.origin, o, sizeof(o));
-				Log("hlab_garg: re-grounded gargantua from (%.1f, %.1f, %.1f) to (%.1f, %.1f, %.1f)%s",
-				    cur.x, cur.y, cur.z, fix.x, fix.y, fix.z,
-				    trapped ? " (was embedded in brush)" : " (had fallen through)");
-			} else {
-				Log("hlab_garg: WARNING settle check: gargantua at (%.1f, %.1f, %.1f), fell %.0f, trapped=%d, no floor found",
-				    cur.x, cur.y, cur.z, fell, trapped ? 1 : 0);
-			}
-		}
-	}
-	if (!g) {
-		// Queued spawn from an earlier request that found the
-		// assets unprecached: retry now that a map load ran.
-		if (g_state.gargQueued && g_state.mapActive &&
-		    now >= g_state.gargSpawnAt) {
-			g_state.gargQueued = false;
-			SpawnGargantuaEvent();
-		}
-		// Auto mode (default on): keep one up - spawn shortly
-		// after every map start, respawn after it dies.  Cooldown
-		// and a per-map cap keep edict usage bounded.
-		if (g_state.cfg.gargantua && g_state.mapActive && g_state.cfg.enable &&
-		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f &&
-		    now > g_state.gargDiedAt + 20.0f && g_state.gargRespawns < 10) {
-			g_state.nextGargCheckAt = now + 5.0f;
-			if (SpawnGargantuaEvent() && GargantuaAlive())
-				g_state.gargRespawns++;
-		}
-		return;
-	}
-	// Point its enemy at the nearest living player so the built-in
-	// monster AI chases and attacks on its own.  Refresh a few
-	// times a second; turn it toward the target at a bounded rate
-	// (its own yaw-speed logic takes over once in combat).
-	if (now < g_state.nextGargCheckAt) return;
-	g_state.nextGargCheckAt = now + 0.3f;
-	Vec3 gargPos = ToVec(g->v.origin);
-	edict_t *best = NULL;
-	float bestDist2 = 1e18f;
-	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
-		edict_t *e = ClientEnt(i);
-		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
-		Vec3 p = ToVec(e->v.origin);
-		float dx = p.x - gargPos.x, dy = p.y - gargPos.y, dz = p.z - gargPos.z;
-		float d2 = dx * dx + dy * dy + dz * dz;
-		if (d2 < bestDist2) { bestDist2 = d2; best = e; }
-	}
-	if (!best) return;
-	g->v.enemy = best;
-	Vec3 tp = ToVec(best->v.origin);
-	float wantYaw = atan2f(tp.y - gargPos.y, tp.x - gargPos.x) * 57.29578f;
-	float diff = WrapAngle180(wantYaw - g->v.angles[1]);
-	float step = diff;
-	const float maxTurn = 90.0f; // per 0.3s refresh -> brisk but not twitchy
-	if (step > maxTurn) step = maxTurn;
-	if (step < -maxTurn) step = -maxTurn;
-	g->v.angles[1] += step;
-}
-
 void UpdateThrownProps(float now)
 {
 	float dt = gpGlobals ? gpGlobals->frametime : 0.01f;
@@ -2273,7 +1769,7 @@ void UpdateThrownProps(float now)
 		vel.z -= 800.0f * 0.02f * dt; // essentially straight, hair of droop
 		Vec3 nw = org + vel * dt;
 		bool consumed = false;
-		// Contact first (clients, then the gargantua).
+		// Contact first (clients).
 		for (int s = 1; s <= g_state.maxClients && s < 64 && !consumed; s++) {
 			edict_t *tgt = ClientEnt(s);
 			if (!GlobalIsClient(tgt, s) || tgt == tp.owner) continue;
@@ -2282,11 +1778,6 @@ void UpdateThrownProps(float now)
 				DamagePlayerByCrowbar(tgt, tp.owner, 25);
 				consumed = true;
 			}
-		}
-		if (!consumed && GargantuaAlive() &&
-		    PointInExpandedBox(nw, g_state.gargEnt, 10.0f)) {
-			ExplodeAtForDamage(nw, tp.owner, 35);
-			consumed = true;
 		}
 		if (!consumed && g_engfuncs.pfnTraceLine) {
 			// Wall / world stop.
@@ -2316,20 +1807,6 @@ void UpdateThrownProps(float now)
 	}
 }
 
-void CmdGarg()
-{
-	ReadCvars();
-	Log("hlab_garg requested (precached=%d, garg.mdl index=%d).",
-	    g_state.bossAssetsPrecached ? 1 : 0,
-	    g_engfuncs.pfnModelIndex ? g_engfuncs.pfnModelIndex("models/garg.mdl") : -1);
-	if (GargantuaAlive()) {
-		Log("hlab_garg: a gargantua is already up (health %.0f).",
-		    g_state.gargEnt->v.health);
-		return;
-	}
-	SpawnGargantuaEvent();
-}
-
 void CmdReload()
 {
 	// Re-exec the addon config and reload name/chat assets.
@@ -2357,7 +1834,6 @@ void RegisterServerCommands()
 	g_engfuncs.pfnAddServerCommand("hlab_setskill", CmdSetSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_botskill", CmdBotSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_reload", CmdReload);
-	g_engfuncs.pfnAddServerCommand("hlab_garg", CmdGarg);
 	g_engfuncs.pfnAddServerCommand("get_pos", CmdGetPos);
 	g_engfuncs.pfnAddServerCommand("hlab_getpos", CmdGetPos);
 	g_state.cmdsRegistered = true;
@@ -2423,69 +1899,12 @@ void ClearAllRecords()
 
 } // namespace
 
-// Runs inside the game DLL's pfnSpawn during map load - the only
-// window where the engine permits precaching.  CGargantua::Spawn
-// precaches its model/sounds/sprites; calling Spawn at runtime
-// (From hlab_garg) without this crashes the server with
-// "Precache can only be done in spawn functions".  One-shot.
-static bool s_precacheHookLogged = false;
-
-void OnEntitySpawnPrecache(edict_t *ent, const char *where)
-{
-	if (!s_precacheHookLogged) {
-		s_precacheHookLogged = true;
-		Log("gargantua precache hook fired via %s (ent '%s').",
-		    where ? where : "?",
-		    ent && !ent->free ? Sz(ent->v.classname) : "(none)");
-	}
-	if (g_state.bossAssetsPrecached) return;
-	if (!g_engfuncs.pfnPrecacheModel || !g_engfuncs.pfnPrecacheSound) return;
-	g_state.bossAssetsPrecached = true;
-	static const char *const kModels[] = {
-		"models/garg.mdl",
-		"sprites/gargeye1.spr",
-		"sprites/xbeam3.spr",
-		"models/metalplategibs.mdl",
-		"models/w_crowbar.mdl", // thrown-crowbar prop
-	};
-	for (size_t i = 0; i < sizeof(kModels) / sizeof(kModels[0]); i++)
-		g_engfuncs.pfnPrecacheModel(kModels[i]);
-	static const char *const kSounds[] = {
-		"weapons/mine_charge.wav",
-		"zombie/claw_strike1.wav", "zombie/claw_strike2.wav",
-		"zombie/claw_strike3.wav",
-		"garg/gar_flameoff1.wav", "garg/gar_flameon1.wav",
-		"garg/gar_flamerun1.wav",
-		"zombie/claw_miss1.wav", "zombie/claw_miss2.wav",
-		"debris/metal4.wav", "debris/metal6.wav",
-		"weapons/ric4.wav", "weapons/ric5.wav",
-		"garg/gar_step1.wav", "garg/gar_step2.wav",
-		"garg/gar_idle1.wav", "garg/gar_idle2.wav", "garg/gar_idle3.wav",
-		"garg/gar_idle4.wav", "garg/gar_idle5.wav",
-		"garg/gar_attack1.wav", "garg/gar_attack2.wav",
-		"garg/gar_attack3.wav",
-		"garg/gar_alert1.wav", "garg/gar_alert2.wav",
-		"garg/gar_alert3.wav",
-		"garg/gar_pain1.wav", "garg/gar_pain2.wav", "garg/gar_pain3.wav",
-		"garg/gar_stomp1.wav",
-		"garg/gar_breathe1.wav", "garg/gar_breathe2.wav",
-		"garg/gar_breathe3.wav",
-	};
-	for (size_t i = 0; i < sizeof(kSounds) / sizeof(kSounds[0]); i++)
-		g_engfuncs.pfnPrecacheSound(kSounds[i]);
-	Log("gargantua assets precached for this map (via %s).",
-	    where ? where : "?");
-}
-
 // Original game-DLL entry point, set by the linked glue (see header).
 void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
 qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
 	const char *address, char rejectReason[128]) = NULL;
 void (*pfnOrigClientPutInServer)(edict_t *ent) = NULL;
 void (*pfnOrigClientKill)(edict_t *ent) = NULL;
-int (*pfnOrigSpawn)(edict_t *ent) = NULL;
-void (*pfnOrigKeyValue)(edict_t *ent, KeyValueData *pkvd) = NULL;
-void (*pfnOrigUse)(edict_t *entUsed, edict_t *entOther) = NULL;
 
 // ------------------------------------------------------------- logging
 void Log(const char *fmt, ...)
@@ -2530,11 +1949,6 @@ void OnPluginDetach()
 void OnGameInit()
 {
 	EnsureInit();
-	// NOTE: do NOT precache here.  On Valve HLDS 10211 GameInit is
-	// not a loading state - precaching garg.mdl here crashes the
-	// server at startup ("Precache can only be done in spawn
-	// functions").  Gargantua assets are precached in the
-	// map-load spawn hook and just before ServerActivate instead.
 	if (gpGlobals)
 		g_state.maxClients = gpGlobals->maxClients > 0 ? gpGlobals->maxClients : 32;
 }
@@ -2542,22 +1956,11 @@ void OnGameInit()
 void OnServerActivate(int edictCount, int maxClients)
 {
 	EnsureInit();
-	// The engine is still in the loading state during
-	// ServerActivate, so precaching is legal here too - the
-	// fallback window if the pfnSpawn hook never fired.
-	OnEntitySpawnPrecache(NULL, "ServerActivate fallback");
-	if (g_state.gargQueued && gpGlobals)
-		g_state.gargSpawnAt = gpGlobals->time + 1.5f;
 	ClearAllRecords();
 	g_state.edictCount = edictCount;
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
 	g_state.mapActive = true;
 	g_state.firstBloodDone = false;
-	g_state.gargEnt = NULL;
-	g_state.nextGargCheckAt = 0.0f;
-	g_state.gargRespawns = 0;
-	g_state.gargCorpse = NULL;
-	g_state.gargSettled = true;
 	g_state.thrownProps.Clear();
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
@@ -2571,9 +1974,6 @@ void OnServerDeactivate()
 	// Remember how many bots were here so the next map/restart can
 	// bring the same crowd back (manual mode included).
 	g_state.rememberedBotCount = CountClients(true);
-	g_state.gargEnt = NULL;
-	g_state.bossAssetsPrecached = false; // re-precache next map load
-	s_precacheHookLogged = false;
 	g_state.thrownProps.Clear();
 	ClearAllRecords();
 	g_state.mapActive = false;
@@ -2617,14 +2017,6 @@ bool OnClientCommand(edict_t *ent)
 	if (!g_engfuncs.pfnCmd_Argv || !g_engfuncs.pfnClientPrintf) return false;
 	const char *cmd = g_engfuncs.pfnCmd_Argv(0);
 	if (!cmd) return false;
-	if (StrEqualCI(cmd, "hlab_garg")) {
-		// Any player can call the gargantua from their own console.
-		bool ok = SpawnGargantuaEvent();
-		g_engfuncs.pfnClientPrintf(ent, print_console,
-			ok ? "HLAB: gargantua spawned! Everyone get it!\n"
-			   : "HLAB: gargantua spawn failed (see server console).\n");
-		return true;
-	}
 	if (StrEqualCI(cmd, "get_pos") || StrEqualCI(cmd, "hlab_getpos")) {
 		// get_pos [playername|slot] - no argument reports your own
 		// position; names with spaces need quotes: get_pos "John Doe".
@@ -2632,16 +2024,6 @@ bool OnClientCommand(edict_t *ent)
 		arg[0] = 0;
 		if (g_engfuncs.pfnCmd_Argc && g_engfuncs.pfnCmd_Argc() > 1)
 			StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
-		if (arg[0] && ArgIsGargantua(arg)) {
-			char pbuf[384];
-			char full[512];
-			if (FormatGargPos(pbuf, (int)sizeof(pbuf)))
-				Format(full, (int)sizeof(full), "HLAB get_pos: %s\n", pbuf);
-			else
-				Format(full, (int)sizeof(full), "HLAB get_pos: no gargantua is up.\n");
-			g_engfuncs.pfnClientPrintf(ent, print_console, full);
-			return true;
-		}
 		edict_t *target = ent;
 		int idx = EntIndex(ent);
 		if (arg[0]) {
@@ -2864,7 +2246,6 @@ void OnStartFrame()
 	// origin forever even after a successful PutInServer.
 	if (g_state.mapActive && g_engfuncs.pfnRunPlayerMove) {
 		UpdateThrownProps(now);
-		UpdateGargantua(now);
 		for (int i = 1; i < 64; i++) {
 			BotRecord *rec = g_bots[i];
 			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;

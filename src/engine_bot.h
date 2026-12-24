@@ -24,19 +24,9 @@ extern qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
 	const char *address, char rejectReason[128]);
 extern void (*pfnOrigClientPutInServer)(edict_t *ent);
 
-// Original game-DLL dispatch/kill entry points, same deal.  Used to
-// spawn the gargantua (monster_gargantua + pfnSpawn), to run its
-// keyvalues, to fire env_explosion for crowbar-vs-gargantua damage,
-// and to run the game's own death path for lethal crowbar hits.
+// Original game-DLL ClientKill, used to run the game's own death
+// path for lethal crowbar hits.
 extern void (*pfnOrigClientKill)(edict_t *ent);
-extern int (*pfnOrigSpawn)(edict_t *ent);
-extern void (*pfnOrigKeyValue)(edict_t *ent, KeyValueData *pkvd);
-extern void (*pfnOrigUse)(edict_t *entUsed, edict_t *entOther);
-
-// Called from the game-DLL pfnSpawn hook (both glues) for every
-// entity spawn.  Precaches the gargantua's assets on the first
-// map-load spawn, the only window the engine allows precaching in.
-void OnEntitySpawnPrecache(edict_t *ent, const char *where);
 
 // Entry points called from the metamod glue files.
 void OnPluginAttach();
