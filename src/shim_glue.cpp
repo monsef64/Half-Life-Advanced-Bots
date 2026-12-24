@@ -161,7 +161,7 @@ void shim_ServerDeactivate(void)
 
 void shim_PlayerPreThink(edict_t *pEntity)
 {
-	// Bots move first (RunPlayerMove), then the game thinks as usual.
+	// Flag maintenance only; bot driving happens in StartFrame.
 	OnPlayerPreThink(pEntity);
 	if (g_origFuncs.pfnPlayerPreThink) g_origFuncs.pfnPlayerPreThink(pEntity);
 }
@@ -372,6 +372,8 @@ C_DLLEXPORT int GetEntityAPI2(DLL_FUNCTIONS *pFunctionTable, int *interfaceVersi
 	}
 
 	pfnOrigClientUserInfoChanged = g_origFuncs.pfnClientUserInfoChanged;
+	pfnOrigClientConnect = g_origFuncs.pfnClientConnect;
+	pfnOrigClientPutInServer = g_origFuncs.pfnClientPutInServer;
 
 	ShimMilestone("GetEntityAPI2: installing hook table");
 	// Start from a verbatim copy of the original table (every entry

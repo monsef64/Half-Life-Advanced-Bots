@@ -773,7 +773,17 @@ bool PickUnusedName(char *out, int size)
 	return true;
 }
 
-void ApplyBotModel(BotRecord &rec);
+// Stock HL player spawn resets pev->flags to FL_CLIENT, erasing the
+// FL_FAKECLIENT bit the engine set for CreateFakeClient's slot.
+// Restore it (after PutInServer, and every frame thereafter) so the
+// engine never tries to send network messages to a fake client.
+void MarkBotFlags(edict_t *ent)
+{
+	if (ent && !ent->free)
+		ent->v.flags |= FL_CLIENT | FL_FAKECLIENT;
+}
+
+bool ApplyBotModel(BotRecord &rec);
 
 bool AddBot(float skillOverride)
 {
@@ -808,17 +818,23 @@ bool AddBot(float skillOverride)
 	rec->brain->Init(index, name, skill, g_state.rng);
 	rec->appliedSkill = skill;
 	g_bots[index] = rec;
+	MarkBotFlags(ent);
 	// Complete the fake-client handshake right away (name/model +
-	// ClientUserInfoChanged).  Without it the engine never finishes
-	// connecting the client: ClientPutInServer never fires and the
-	// manager would kick the bot as "never entered the game".
-	ApplyBotModel(*rec);
+	// game ClientConnect/ClientPutInServer - see ApplyBotModel).
+	// Without it no player entity is ever created for the slot:
+	// the bot sits in "connecting" limbo, never spawns, and never
+	// appears on the map.
+	if (!ApplyBotModel(*rec)) {
+		KickRecord(rec);
+		CleanupRecord(index);
+		return false;
+	}
 	Log("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
 		skillOverride >= 0.0f ? " [override]" : "");
 	return true;
 }
 
-void ApplyBotModel(BotRecord &rec)
+bool ApplyBotModel(BotRecord &rec)
 {
 	static const char *const kModels[] = { "gordon", "barney", "scientist", "hgrunt", "zombie" };
 	char valid[5][24];
@@ -833,19 +849,48 @@ void ApplyBotModel(BotRecord &rec)
 			validCount++;
 		}
 	}
-	// Always notify the game DLL, even if no model file validated:
-	// ClientUserInfoChanged is what completes a fake client's
-	// connection (it triggers ClientPutInServer).  Skipping it
-	// leaves the bot stuck in "connecting" until it is dropped.
 	char *info = g_engfuncs.pfnGetInfoKeyBuffer(rec.ent);
-	if (!info) return;
+	if (!info) return false;
 	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "name", rec.name);
 	if (validCount > 0) {
 		const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
 		g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
 	}
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "topcolor", (char *)"100");
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "bottomcolor", (char *)"50");
 	if (pfnOrigClientUserInfoChanged)
 		pfnOrigClientUserInfoChanged(rec.ent, info);
+	MarkBotFlags(rec.ent);
+	if (rec.putInServer) return true;
+
+	// Finish connecting the fake client the way PODBot does: call
+	// the game DLL's ClientConnect and ClientPutInServer ourselves.
+	// CreateFakeClient only reserves the slot; the engine does not
+	// run the connect/put-in-server handshake for fake clients, and
+	// ClientUserInfoChanged alone never creates the player entity -
+	// the bot would never spawn or appear on the map.
+	if (pfnOrigClientConnect) {
+		const char *connectName = Sz(rec.ent->v.netname);
+		if (!connectName || !connectName[0]) connectName = rec.name;
+		char reject[128];
+		reject[0] = 0;
+		if (!pfnOrigClientConnect(rec.ent, connectName, "127.0.0.1", reject)) {
+			Log("bot \"%s\" refused by the game (slot %d): %s", rec.name,
+				rec.index, reject[0] ? reject : "no reason given");
+			return false;
+		}
+	}
+	if (pfnOrigClientPutInServer) {
+		pfnOrigClientPutInServer(rec.ent);
+		rec.putInServer = true;
+		rec.joinedAt = gpGlobals ? gpGlobals->time : 0;
+		// Player spawn inside PutInServer clears FL_FAKECLIENT;
+		// put it back before the engine's next frame.
+		MarkBotFlags(rec.ent);
+	} else {
+		LogDebug("no original ClientPutInServer available; bot \"%s\" may not spawn", rec.name);
+	}
+	return true;
 }
 
 // ------------------------------------------------------------ nav load
@@ -1368,11 +1413,16 @@ void CmdStatus()
 	for (int i = 1; i < 64; i++) {
 		BotRecord *rec = g_bots[i];
 		if (!rec) continue;
-		Log("  bot slot %d \"%s\" skill=%.0f%s goal=%d target=%d",
+		Log("  bot slot %d \"%s\" skill=%.0f%s goal=%d target=%d hp=%.0f pos=(%.0f,%.0f,%.0f)%s",
 			i, rec->name, rec->brain ? rec->brain->EffectiveSkill() : 0.0f,
 			rec->skillOverride >= 0.0f ? " [override]" : "",
 			rec->brain ? rec->brain->Goal() : -1,
-			rec->brain ? rec->brain->TargetIndex() : -1);
+			rec->brain ? rec->brain->TargetIndex() : -1,
+			rec->ent ? rec->ent->v.health : 0.0f,
+			rec->ent ? rec->ent->v.origin[0] : 0.0f,
+			rec->ent ? rec->ent->v.origin[1] : 0.0f,
+			rec->ent ? rec->ent->v.origin[2] : 0.0f,
+			rec->putInServer ? "" : " [connecting]");
 	}
 	Log("---------------------");
 }
@@ -1513,6 +1563,9 @@ void ClearAllRecords()
 
 // Original game-DLL entry point, set by the linked glue (see header).
 void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
+qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
+	const char *address, char rejectReason[128]) = NULL;
+void (*pfnOrigClientPutInServer)(edict_t *ent) = NULL;
 
 // ------------------------------------------------------------- logging
 void Log(const char *fmt, ...)
@@ -1629,47 +1682,58 @@ bool OnClientCommand(edict_t *ent)
 	return true;
 }
 
+// One bot think + move.  Driven from OnStartFrame (PODBot style):
+// the engine calls PlayerPreThink in the middle of physics, after
+// this frame's movement was already decided, and some engine builds
+// skip PreThink for fake clients entirely.  StartFrame always runs.
+void BotThinkFrame(BotRecord &rec)
+{
+	if (!rec.brain || !rec.ent || rec.ent->free) return;
+	if (!g_engfuncs.pfnRunPlayerMove) return;
+	edict_t *ent = rec.ent;
+
+	BotSense sense;
+	BuildSense(rec, sense);
+	DetectPickupGains(rec, sense);
+	// Re-read gained ammo into this sense (DetectPickupGains filled rec).
+	memcpy(sense.ammoGained, rec.gainedAmmo, sizeof(sense.ammoGained));
+	memset(rec.gainedAmmo, 0, sizeof(rec.gainedAmmo));
+
+	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
+	BotCmd cmd;
+	rec.brain->Think(sense, world, cmd);
+	ApplyCmd(rec, cmd);
+
+	// Chat reactions.
+	Bot *brain = rec.brain;
+	if (brain->JustSpawned()) {
+		brain->ClearJustSpawned();
+		MaybeSay(rec, CH_SPAWN, 0.3f);
+	}
+	if (brain->LastKillTime() > rec.lastKillSeen) {
+		rec.lastKillSeen = brain->LastKillTime();
+		float chance = brain->Params().chatChance * 0.8f;
+		if (!g_state.firstBloodDone) {
+			g_state.firstBloodDone = true;
+			MaybeSay(rec, CH_FIRST, 0.9f);
+		} else {
+			MaybeSay(rec, CH_KILL, chance);
+		}
+	}
+	// Death transition chat.
+	if (rec.wasAlive && !sense.alive)
+		MaybeSay(rec, CH_DEATH, 0.5f);
+	rec.wasAlive = sense.alive;
+}
+
 void OnPlayerPreThink(edict_t *ent)
 {
 	int index = EntIndex(ent);
 	if (index < 1 || index >= 64) return;
 	BotRecord *rec = g_bots[index];
-	if (!rec || !rec->brain || rec->ent != ent) return;
+	if (!rec || rec->ent != ent) return;
 	if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
-	if (!g_engfuncs.pfnRunPlayerMove) return;
-
-	BotSense sense;
-	BuildSense(*rec, sense);
-	DetectPickupGains(*rec, sense);
-	// Re-read gained ammo into this sense (DetectPickupGains filled rec).
-	memcpy(sense.ammoGained, rec->gainedAmmo, sizeof(sense.ammoGained));
-	memset(rec->gainedAmmo, 0, sizeof(rec->gainedAmmo));
-
-	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
-	BotCmd cmd;
-	rec->brain->Think(sense, world, cmd);
-	ApplyCmd(*rec, cmd);
-
-	// Chat reactions.
-	Bot *brain = rec->brain;
-	if (brain->JustSpawned()) {
-		brain->ClearJustSpawned();
-		MaybeSay(*rec, CH_SPAWN, 0.3f);
-	}
-	if (brain->LastKillTime() > rec->lastKillSeen) {
-		rec->lastKillSeen = brain->LastKillTime();
-		float chance = brain->Params().chatChance * 0.8f;
-		if (!g_state.firstBloodDone) {
-			g_state.firstBloodDone = true;
-			MaybeSay(*rec, CH_FIRST, 0.9f);
-		} else {
-			MaybeSay(*rec, CH_KILL, chance);
-		}
-	}
-	// Death transition chat.
-	if (rec->wasAlive && !sense.alive)
-		MaybeSay(*rec, CH_DEATH, 0.5f);
-	rec->wasAlive = sense.alive;
+	MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
 }
 
 void OnStartFrame()
@@ -1683,13 +1747,18 @@ void OnStartFrame()
 		ManagerTick(now);
 	}
 
-	// NOTE: no spawn "kickstart" usercmd is fed to connecting fake
-	// clients here: calling RunPlayerMove before the engine has
-	// finished connecting a fake client crashes PM_PlayerMove on
-	// some engine builds.  The engine completes fake-client
-	// connection itself (ClientPutInServer fires without a usercmd);
-	// OnPlayerPreThink also flips putInServer as a safety net for
-	// the case where PutInServer fired before the record existed.
+	// Drive every bot that is in the game: think + RunPlayerMove,
+	// once per frame (PODBot style).  Fake clients get no usercmds
+	// from the engine, so without this they stand at the world
+	// origin forever even after a successful PutInServer.
+	if (g_state.mapActive && g_engfuncs.pfnRunPlayerMove) {
+		for (int i = 1; i < 64; i++) {
+			BotRecord *rec = g_bots[i];
+			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;
+			MarkBotFlags(rec->ent);
+			BotThinkFrame(*rec);
+		}
+	}
 }
 
 } // namespace hlab

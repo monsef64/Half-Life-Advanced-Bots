@@ -17,6 +17,14 @@ extern globalvars_t *gpGlobals;
 // then skipped).
 extern void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer);
 
+// Original game-DLL ClientConnect / ClientPutInServer, same deal.
+// Spawn sequence for a fake client (PODBot-style): after
+// CreateFakeClient, the plugin must call these itself - the engine
+// does not run them for fake clients.  May be NULL.
+extern qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
+	const char *address, char rejectReason[128]);
+extern void (*pfnOrigClientPutInServer)(edict_t *ent);
+
 // Entry points called from the metamod glue files.
 void OnPluginAttach();
 void OnPluginDetach();

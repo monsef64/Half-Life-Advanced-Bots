@@ -64,7 +64,7 @@ static void mm_ServerDeactivate(void)
 
 static void mm_PlayerPreThink(edict_t *pEntity)
 {
-	// Bots move first (RunPlayerMove), then the game thinks as usual.
+	// Flag maintenance only; bot driving happens in StartFrame.
 	OnPlayerPreThink(pEntity);
 	if (gpGamedllFuncs && MDLL_PlayerPreThink) MDLL_PlayerPreThink(pEntity);
 	SET_META_RESULT(MRES_HANDLED);

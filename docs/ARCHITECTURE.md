@@ -29,8 +29,12 @@ natively against fakes (`tests/test_hlab.cpp`).
 
 ## Per-frame data flow
 
-1. **Engine** calls game-DLL `PlayerPreThink` for every player; our
-   metamod hook intercepts bots first.
+1. **Engine** calls `StartFrame` every frame; our hook thinks and
+   drives each in-game bot from there (PODBot style - fake clients
+   get no usercmds, and `PlayerPreThink` is mid-physics / skipped
+   for fake clients on some builds).  Bots are put into the game
+   at add time by calling the game DLL's `ClientConnect` +
+   `ClientPutInServer` for the `CreateFakeClient` slot.
 2. **Adapter** (`BuildSense`) snapshots the world for that bot:
    self state (origin/velocity/health/armour/weapon mask/viewmodel
    weapon/flags), other clients (with a staggered per-enemy LOS cache
