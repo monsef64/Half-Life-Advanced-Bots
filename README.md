@@ -200,9 +200,12 @@ hlab_join_delay 1.5
 | `hlab_nav_rebuild` | Rebuild the navgraph for the current map from scratch. |
 | `hlab_reload` | Re-exec `hlab.cfg`, reload names/chat banks. |
 | `hlab_garg` | Spawn a gargantua at the map's helicopter/nuke anchor (crossfire's pad). Bots abandon each other and hunt it until it dies. |
+| `get_pos <playername\|slot>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
 
 In-game, players can type `hlab_status` / `hlab_help` in their console
-for a short bot summary. Bot administration is server-console/RCON only.
+for a short bot summary, and `get_pos <playername|slot>` (or just
+`get_pos` for their own position) to look up any player's position.
+Bot administration is server-console/RCON only.
 
 ## How the pathfinding works
 

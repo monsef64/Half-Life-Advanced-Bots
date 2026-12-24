@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24g"
+#define HLAB_BUILD_STAMP "2026-12-24h"
 
 namespace {
 
@@ -776,6 +776,76 @@ BotRecord *FindRecordByArg(const char *arg)
 	for (int i = 1; i < 64; i++)
 		if (g_bots[i] && StrEqualCI(g_bots[i]->name, arg)) return g_bots[i];
 	return NULL;
+}
+
+// Resolve any player (human or bot) by slot number, exact name, or a
+// unique case-insensitive substring of the name (for get_pos).
+// *outIndex receives the slot, 0 = not found, negative = -count when
+// the substring matches several players (ambiguous).
+edict_t *FindPlayerByArg(const char *arg, int *outIndex)
+{
+	if (outIndex) *outIndex = 0;
+	if (!arg || !*arg) return NULL;
+	int numeric = atoi(arg);
+	if (numeric >= 1 && numeric < 64) {
+		edict_t *e = ClientEnt(numeric);
+		if (!SlotOccupied(e, numeric)) return NULL; // empty slot
+		if (outIndex) *outIndex = numeric;
+		return e;
+	}
+	edict_t *partial = NULL;
+	int partialIndex = 0, partialCount = 0;
+	for (int i = 1; i <= CurrentMaxClients() && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!SlotOccupied(e, i)) continue;
+		char name[64];
+		ClientName(e, name, (int)sizeof(name));
+		if (!name[0]) StrCopy(name, (int)sizeof(name), Sz(e->v.netname));
+		if (!name[0] && g_bots[i])
+			StrCopy(name, (int)sizeof(name), g_bots[i]->name);
+		if (!name[0]) continue;
+		if (StrEqualCI(name, arg)) {
+			if (outIndex) *outIndex = i;
+			return e;
+		}
+		if (StrContainsCI(name, arg)) {
+			partial = e;
+			partialIndex = i;
+			partialCount++;
+		}
+	}
+	if (partialCount == 1) {
+		if (outIndex) *outIndex = partialIndex;
+		return partial;
+	}
+	if (partialCount > 1 && outIndex) *outIndex = -partialCount;
+	return NULL;
+}
+
+const char *PlayerStateName(edict_t *ent, int index)
+{
+	if (!GlobalIsClient(ent, index)) return "connecting";
+	if ((ent->v.flags & FL_SPECTATOR) != 0) return "spectator";
+	return ClientAlive(&ent->v) ? "alive" : "dead";
+}
+
+// One-line position report for get_pos: name, slot, kind, state,
+// origin, view angles, health/armor.
+void FormatPlayerPos(edict_t *ent, int index, char *buf, int bufSize)
+{
+	char name[64];
+	ClientName(ent, name, (int)sizeof(name));
+	if (!name[0]) StrCopy(name, (int)sizeof(name), Sz(ent->v.netname));
+	if (!name[0] && index >= 1 && index < 64 && g_bots[index])
+		StrCopy(name, (int)sizeof(name), g_bots[index]->name);
+	if (!name[0]) StrCopy(name, (int)sizeof(name), "(unknown)");
+	Format(buf, bufSize,
+		"\"%s\" slot %d [%s, %s] origin (%.1f, %.1f, %.1f) angles (%.1f, %.1f, %.1f) health %.0f armor %.0f",
+		name, index, (index >= 1 && index < 64 && g_bots[index]) ? "bot" : "player",
+		PlayerStateName(ent, index),
+		ent->v.origin[0], ent->v.origin[1], ent->v.origin[2],
+		ent->v.v_angle[0], ent->v.v_angle[1], ent->v.v_angle[2],
+		ent->v.health, ent->v.armorvalue);
 }
 
 // --------------------------------------------------------------- chat
@@ -1586,6 +1656,30 @@ void CmdKillBots()
 	Log("hlab_killbots: kicked %d bot(s).", n);
 }
 
+void CmdGetPos()
+{
+	char arg[64];
+	arg[0] = 0;
+	if (g_engfuncs.pfnCmd_Argc() > 1)
+		StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+	if (!arg[0]) {
+		Log("get_pos: usage: get_pos <playername|slot>  (quote names with spaces)");
+		return;
+	}
+	int index = 0;
+	edict_t *e = FindPlayerByArg(arg, &index);
+	if (!e) {
+		if (index < 0)
+			Log("get_pos: \"%s\" matches %d players - use the exact name or slot number.", arg, -index);
+		else
+			Log("get_pos: player \"%s\" not found.", arg);
+		return;
+	}
+	char buf[384];
+	FormatPlayerPos(e, index, buf, (int)sizeof(buf));
+	Log("get_pos: %s", buf);
+}
+
 void CmdStatus()
 {
 	ReadCvars();
@@ -2144,6 +2238,8 @@ void RegisterServerCommands()
 	g_engfuncs.pfnAddServerCommand("hlab_botskill", CmdBotSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_reload", CmdReload);
 	g_engfuncs.pfnAddServerCommand("hlab_garg", CmdGarg);
+	g_engfuncs.pfnAddServerCommand("get_pos", CmdGetPos);
+	g_engfuncs.pfnAddServerCommand("hlab_getpos", CmdGetPos);
 	g_state.cmdsRegistered = true;
 }
 
@@ -2408,11 +2504,52 @@ bool OnClientCommand(edict_t *ent)
 			   : "HLAB: gargantua spawn failed (see server console).\n");
 		return true;
 	}
+	if (StrEqualCI(cmd, "get_pos") || StrEqualCI(cmd, "hlab_getpos")) {
+		// get_pos [playername|slot] - no argument reports your own
+		// position; names with spaces need quotes: get_pos "John Doe".
+		char arg[64];
+		arg[0] = 0;
+		if (g_engfuncs.pfnCmd_Argc && g_engfuncs.pfnCmd_Argc() > 1)
+			StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+		edict_t *target = ent;
+		int idx = EntIndex(ent);
+		if (arg[0]) {
+			int tIdx = 0;
+			edict_t *t = FindPlayerByArg(arg, &tIdx);
+			if (!t) {
+				char ebuf[256];
+				if (tIdx < 0)
+					Format(ebuf, (int)sizeof(ebuf),
+						"HLAB get_pos: \"%s\" matches %d players - use exact name or slot.\n", arg, -tIdx);
+				else
+					Format(ebuf, (int)sizeof(ebuf),
+						"HLAB get_pos: player \"%s\" not found.\n", arg);
+				g_engfuncs.pfnClientPrintf(ent, print_console, ebuf);
+				return true;
+			}
+			target = t;
+			idx = tIdx;
+		}
+		char pbuf[384];
+		FormatPlayerPos(target, idx, pbuf, (int)sizeof(pbuf));
+		if (target != ent && GlobalIsClient(ent, EntIndex(ent)) &&
+		    GlobalIsClient(target, idx)) {
+			char full[512];
+			Format(full, (int)sizeof(full), "HLAB get_pos: %s (%.0f units from you)\n",
+				pbuf, Distance(ToVec(ent->v.origin), ToVec(target->v.origin)));
+			g_engfuncs.pfnClientPrintf(ent, print_console, full);
+		} else {
+			char full[512];
+			Format(full, (int)sizeof(full), "HLAB get_pos: %s\n", pbuf);
+			g_engfuncs.pfnClientPrintf(ent, print_console, full);
+		}
+		return true;
+	}
 	if (!StrEqualCI(cmd, "hlab_status") && !StrEqualCI(cmd, "hlab_help"))
 		return false;
 	char buf[512];
 	Format(buf, (int)sizeof(buf),
-		"HLAB: %d bot(s) running, skill %.0f (%s). Server owners: see addons/hlab/hlab.cfg\n",
+		"HLAB: %d bot(s) running, skill %.0f (%s). Players: get_pos <playername|slot> shows a position.\n",
 		CountClients(true), EffectiveSkill(), SkillLevelName(g_state.cfg.difficulty));
 	g_engfuncs.pfnClientPrintf(ent, print_console, buf);
 	return true;
