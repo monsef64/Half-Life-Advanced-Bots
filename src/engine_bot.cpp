@@ -813,7 +813,7 @@ bool AddBot(float skillOverride)
 	// connecting the client: ClientPutInServer never fires and the
 	// manager would kick the bot as "never entered the game".
 	ApplyBotModel(*rec);
-	LogDebug("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
+	Log("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
 		skillOverride >= 0.0f ? " [override]" : "");
 	return true;
 }
@@ -1593,7 +1593,7 @@ void OnClientPutInServer(edict_t *ent)
 	ApplyBotModel(*rec);
 	CopyNameFromClient(*rec);
 	MaybeSay(*rec, CountClients(true) <= 1 ? CH_GREET : CH_SPAWN, 0.55f);
-	LogDebug("bot \"%s\" entered slot %d", rec->name, index);
+	Log("bot \"%s\" entered slot %d", rec->name, index);
 }
 
 void OnClientDisconnect(edict_t *ent)
@@ -1683,20 +1683,13 @@ void OnStartFrame()
 		ManagerTick(now);
 	}
 
-	// Kickstart fake clients still finishing their connection: the
-	// engine only calls PlayerPreThink (and thus our bot think) once
-	// a client is spawned, and the transition to spawned needs a
-	// first usercmd - a chicken-and-egg deadlock for fresh bots.
-	// Feed not-yet-in-game bots a no-op usercmd each frame until
-	// ClientPutInServer fires (the same trick PODBot uses).
-	if (g_engfuncs.pfnRunPlayerMove) {
-		float zeroAngles[3] = { 0.0f, 0.0f, 0.0f };
-		for (int i = 1; i < 64; i++) {
-			BotRecord *rec = g_bots[i];
-			if (!rec || rec->putInServer || !rec->ent || rec->ent->free) continue;
-			g_engfuncs.pfnRunPlayerMove(rec->ent, zeroAngles, 0.0f, 0.0f, 0.0f, 0, 0, 10);
-		}
-	}
+	// NOTE: no spawn "kickstart" usercmd is fed to connecting fake
+	// clients here: calling RunPlayerMove before the engine has
+	// finished connecting a fake client crashes PM_PlayerMove on
+	// some engine builds.  The engine completes fake-client
+	// connection itself (ClientPutInServer fires without a usercmd);
+	// OnPlayerPreThink also flips putInServer as a safety net for
+	// the case where PutInServer fired before the record existed.
 }
 
 } // namespace hlab
