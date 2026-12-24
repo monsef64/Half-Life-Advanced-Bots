@@ -24,7 +24,6 @@ $ meta list
 - [Features](#features)
 - [Requirements](#requirements)
 - [Quick install (prebuilt)](#quick-install-prebuilt)
-- [Standalone mod (no Metamod)](#standalone-mod-no-metamod)
 - [Configuration](#configuration)
 - [Server console commands](#server-console-commands)
 - [How the pathfinding works](#how-the-pathfinding-works)
@@ -80,7 +79,7 @@ $ meta list
 | Component | Detail |
 |---|---|
 | Half-Life Dedicated Server | Linux, Protocol 48 — **pre-Anniversary builds (4554+)**, via SteamCMD app 90 or the hlds-run archive |
-| Metamod | [metamod-hl1](https://github.com/alliedmodders/metamod-hl1) (or metamod-p) for the plugin build — **or none at all**: the standalone mod variant below needs only a stock HLDS tree |
+| Metamod | [metamod-hl1](https://github.com/alliedmodders/metamod-hl1) (or metamod-p) |
 | Game | `valve` (Half-Life Deathmatch) is the primary target; the plugin loads on other GoldSrc mods but bot weapon knowledge is HLDM's arsenal |
 
 ## Quick install (prebuilt)
@@ -118,39 +117,6 @@ The first time each map loads you'll see
 graph is loaded from `addons/hlab/nav/<map>.nav` instantly. If you
 edit/replace a `.bsp`, its signature changes and the cache rebuilds
 automatically.
-
-## Standalone mod (no Metamod)
-
-If you don't run Metamod, HLAB also ships as a self-contained GoldSrc
-mod: an `hlab/` game folder, 1:1 like `valve/`, whose game DLL is a
-small shim that loads Valve's original `hl_i386.so`, forwards its
-whole `DLL_FUNCTIONS` table, and splices in the same bot hooks the
-Metamod plugin uses. No Metamod, no `plugins.ini` - just the folder.
-
-```bash
-# after `make` (or use the prebuilt DLL in packaging/standalone/):
-./packaging/install_standalone.sh /path/to/hlds
-
-# then run from the HLDS root:
-./hlds_run -game hlab +map crossfire
-```
-
-`liblist.gam` declares `gamedll_linux "dlls/hl_i386.so"` and
-`fallback_dir "valve"`, so maps and assets still resolve from
-`valve/`. Config assets (`hlab.cfg`, `names.txt`, `chat.txt`) live in
-the mod folder root and are auto-exec'd exactly as with the plugin;
-navgraphs cache to `hlab/nav/`. All `hlab_*` cvars and console
-commands are identical.
-
-**Drop-in variant:** `install_standalone.sh <HLDS> --dropin` puts
-the shim at `valve/dlls/hl_i386.so` instead (the original is renamed
-to `hl_i386.orig.so`) with the config assets in `valve/` - run with
-`-game valve` as usual, no mod folder needed. The shim locates the
-original via `$HLAB_ORIGDLL`, then `<gamedir>/dlls/hl_i386.orig.so`,
-then `valve/dlls/hl_i386.so`.
-
-Both modes preserve your edited config files on re-install unless
-`--force` is given.
 
 ## Configuration
 
@@ -359,9 +325,9 @@ machine. `hlab_debug 1` gives verbose server logging while developing.
 ## Releasing
 
 Tag a version and GitHub Actions (`.github/workflows/build.yml`)
-builds both variants with Zig, runs the test suite, sanity-checks
-the binaries (ELF32 i386 + exports), and attaches
-`hlab-metamod-<tag>.zip` / `hlab-standalone-<tag>.zip` to a GitHub
+builds the plugin with Zig, runs the test suite, sanity-checks
+the binary (ELF32 i386 + exports), and attaches
+`hlab-metamod-<tag>.zip` to a GitHub
 Release:
 
 ```bash

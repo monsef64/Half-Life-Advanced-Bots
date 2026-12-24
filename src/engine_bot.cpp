@@ -315,13 +315,6 @@ void ResolveGameDir()
 void ResolveAddonDir()
 {
 	char path[512];
-	// Standalone mod layout: assets live in the game dir root itself
-	// (hlab/names.txt when running -game hlab).
-	Format(path, (int)sizeof(path), "%s/names.txt", g_state.gameDir);
-	if (FileExistsPath(path)) {
-		StrCopy(g_state.addonDir, (int)sizeof(g_state.addonDir), g_state.gameDir);
-		return;
-	}
 	Format(path, (int)sizeof(path), "addons/hlab/names.txt");
 	if (FileExistsPath(path)) {
 		strncpy(g_state.addonDir, "addons/hlab", sizeof(g_state.addonDir) - 1);

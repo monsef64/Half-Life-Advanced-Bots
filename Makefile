@@ -22,39 +22,17 @@ OBJS     := $(SRCS:%.cpp=build32/%.o)
 TARGET   ?= packaging/addons/hlab/hlab_i386.so
 LDFLAGS  := -shared -nostdlib
 
-# Standalone-mod build (no Metamod): the same engine_bot core linked
-# with shim_glue.cpp instead of the metamod glue.  Produces the game
-# DLL for the "hlab" mod folder (see packaging/standalone/).
-SHIM_SRCS := src/shim_glue.cpp src/engine_bot.cpp src/botbrain.cpp \
-             src/navgraph.cpp src/navbuilder.cpp src/skill.cpp
-SHIM_OBJS  := $(SHIM_SRCS:%.cpp=build32/%.o)
-SHIM_TARGET ?= packaging/standalone/hlab/dlls/hl_i386.so
-
 TEST_BIN := build-test/test_hlab
 TEST_SRCS := tests/test_hlab.cpp src/skill.cpp src/navgraph.cpp src/navbuilder.cpp src/botbrain.cpp
 
-.PHONY: all clean test install standalone install-standalone
-all: $(TARGET) standalone
+.PHONY: all clean test install
+all: $(TARGET)
 
 $(TARGET): $(OBJS)
 	mkdir -p $(dir $@)
 	$(CXX) $(M32) $(LDFLAGS) -o $@ $(OBJS) -lc -lm
 	@echo "Built $@"
 	@readelf -h $@ 2>/dev/null | grep -E "Class|Machine" || true
-
-$(SHIM_TARGET): $(SHIM_OBJS)
-	mkdir -p $(dir $@)
-	$(CXX) $(M32) $(LDFLAGS) -o $@ $(SHIM_OBJS) -lc -lm -Wl,--no-as-needed -Wl,--version-script=src/shim.exports -ldl
-	@echo "Built $@"
-	@readelf -h $@ 2>/dev/null | grep -E "Class|Machine" || true
-
-# Stage a complete standalone mod folder (game DLL + config assets)
-# at packaging/standalone/hlab/, mirroring a valve/-style game dir.
-standalone: $(SHIM_TARGET)
-	@for f in hlab.cfg names.txt chat.txt; do \
-		cp -f packaging/addons/hlab/$$f packaging/standalone/hlab/$$f; \
-	done
-	@echo "Standalone mod staged in packaging/standalone/hlab/ (run ./hlds_run -game hlab)"
 
 build32/%.o: %.cpp
 	mkdir -p $(dir $@)
@@ -73,15 +51,9 @@ $(TEST_BIN): $(TEST_SRCS) $(wildcard src/*.h)
 #   make install HLDS_DIR=/path/to/hlds GAME=valve
 HLDS_DIR ?=
 GAME     ?= valve
-install: $(TARGET) standalone
+install: $(TARGET)
 	@test -n "$(HLDS_DIR)" || { echo "usage: make install HLDS_DIR=/path/to/hlds [GAME=valve]"; exit 1; }
 	./packaging/install.sh "$(HLDS_DIR)" "$(GAME)"
-
-# Install the standalone mod (no Metamod needed):
-#   make install-standalone HLDS_DIR=/path/to/hlds
-install-standalone: standalone
-	@test -n "$(HLDS_DIR)" || { echo "usage: make install-standalone HLDS_DIR=/path/to/hlds"; exit 1; }
-	./packaging/install_standalone.sh "$(HLDS_DIR)"
 
 clean:
 	rm -rf build32 build-test dist

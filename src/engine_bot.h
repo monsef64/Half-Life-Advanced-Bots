@@ -11,9 +11,8 @@ namespace hlab {
 extern enginefuncs_t g_engfuncs;
 extern globalvars_t *gpGlobals;
 
-// Original game-DLL ClientUserInfoChanged, provided by whichever glue
-// is linked in (Metamod: game's own table entry; standalone shim: the
-// forwarded original valve DLL entry).  May be NULL (model change is
+// Original game-DLL ClientUserInfoChanged, wired from the game's own
+// table entry by the Metamod glue.  May be NULL (model change is
 // then skipped).
 extern void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer);
 

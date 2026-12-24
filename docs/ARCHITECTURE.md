@@ -136,24 +136,3 @@ counter-clockwise, pitch positive = look down.
 - **Waypoints overrides**: the `.nav` cache is a plain binary format
   (see `navgraph.cpp` `Save/Load`); tools can already read it back.
 
-## Standalone shim variant (`src/shim_glue.cpp`)
-
-The same `engine_bot.cpp` core also links into a Metamod-free game
-DLL. The engine loads the shim as the game DLL (the `hlab` mod's
-`dlls/hl_i386.so` via `liblist.gam` + `fallback_dir "valve"`, or
-drop-in over `valve/dlls/hl_i386.so`); the shim `dlopen()`s Valve's
-original DLL, forwards `GiveFnptrsToDll`, copies its
-`DLL_FUNCTIONS` table verbatim, and overwrites the same ten entries
-the Metamod glue hooks (`dllapi.cpp`), calling the originals through
-the copied table. Original-DLL lookup order: `$HLAB_ORIGDLL`,
-`<gamedir>/dlls/hl_i386.orig.so`, `valve/dlls/hl_i386.orig.so`,
-`valve/dlls/hl_i386.so` (the gamedir's own `hl_i386.so` is never
-tried - that would be the shim itself; a self-pointer check in
-`TryLoadOriginal` guards this regardless). Loading/forwarding is
-lazy and idempotent because the engine may call `GetEntityAPI2`
-before or after `GiveFnptrsToDll`. `pfnOrigClientUserInfoChanged`
-(section above) is wired to the original's table entry here, just as
-the Metamod glue wires it from `gpGamedllFuncs`. Asset resolution
-(`ResolveAddonDir`) probes `<gamedir>/names.txt` first, so the mod
-folder layout (`hlab.cfg`, `names.txt`, `chat.txt`, `nav/`) works
-unchanged; the metamod `addons/hlab/` layout remains the fallback.
