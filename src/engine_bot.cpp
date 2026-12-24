@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24e"
+#define HLAB_BUILD_STAMP "2026-12-24f"
 
 namespace {
 
@@ -2281,12 +2281,11 @@ void OnPluginDetach()
 void OnGameInit()
 {
 	EnsureInit();
-	// The game precaches all its weapon assets in GameInit - the
-	// one precache window that works on every engine build, and
-	// the registrations persist.  Use it for the gargantua assets
-	// so a runtime spawn can never hit the "precache only in
-	// spawn functions" Host_Error.
-	OnEntitySpawnPrecache(NULL, "GameInit");
+	// NOTE: do NOT precache here.  On Valve HLDS 10211 GameInit is
+	// not a loading state - precaching garg.mdl here crashes the
+	// server at startup ("Precache can only be done in spawn
+	// functions").  Gargantua assets are precached in the
+	// map-load spawn hook and just before ServerActivate instead.
 	if (gpGlobals)
 		g_state.maxClients = gpGlobals->maxClients > 0 ? gpGlobals->maxClients : 32;
 }

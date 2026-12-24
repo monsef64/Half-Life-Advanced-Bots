@@ -61,6 +61,10 @@ static int mm_Spawn(edict_t *pent)
 
 static void mm_ServerActivate(edict_t *pEdictList, int edictCount, int clientMax)
 {
+	// Precache gargantua assets before the game sees
+	// ServerActivate: still the loading state here, and earlier
+	// than any client signon resource list is built.
+	OnEntitySpawnPrecache(pEdictList, "ServerActivate (pre-game)");
 	if (gpGamedllFuncs && MDLL_ServerActivate)
 		MDLL_ServerActivate(pEdictList, edictCount, clientMax);
 	OnServerActivate(edictCount, clientMax);

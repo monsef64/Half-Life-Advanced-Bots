@@ -155,6 +155,9 @@ int shim_Spawn(edict_t *pent)
 
 void shim_ServerActivate(edict_t *pEdictList, int edictCount, int clientMax)
 {
+	// Precache gargantua assets before the game sees
+	// ServerActivate (still the loading state at this point).
+	OnEntitySpawnPrecache(pEdictList, "ServerActivate (pre-game)");
 	if (g_origFuncs.pfnServerActivate)
 		g_origFuncs.pfnServerActivate(pEdictList, edictCount, clientMax);
 	OnServerActivate(edictCount, clientMax);
