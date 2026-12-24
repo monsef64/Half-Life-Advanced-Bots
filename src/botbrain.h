@@ -82,10 +82,12 @@ struct BotSense {
 	float ammoGained[AP_COUNT]; // ammo picked up this tick (adapter-detected)
 	float lastDamageTime;       // time of last damage taken, -1000 if never
 	int lastDamager;            // client index, -1 if unknown
+	bool gargActive;            // a gargantua is up (adapter-filled)
+	Vec3 gargPos;               // its last known position
 	BotSense() : now(0), frameDt(0.01f), health(100), armor(0), weaponsMask(0),
 		currentWeapon(WID_NONE), alive(false), onGround(false), ducked(false),
 		inWater(false), viewPitch(0), viewYaw(0), enemyCount(0), noiseCount(0),
-		lastDamageTime(-1000.0f), lastDamager(-1)
+		lastDamageTime(-1000.0f), lastDamager(-1), gargActive(false), gargPos()
 	{
 		memset(ammoGained, 0, sizeof(ammoGained));
 	}

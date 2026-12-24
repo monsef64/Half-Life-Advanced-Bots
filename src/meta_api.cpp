@@ -74,6 +74,14 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME /*now*/,
 		pfnOrigClientConnect = MDLL_ClientConnect;
 	if (gpGamedllFuncs && MDLL_ClientPutInServer)
 		pfnOrigClientPutInServer = MDLL_ClientPutInServer;
+	if (gpGamedllFuncs && MDLL_FUNC->pfnClientKill)
+		pfnOrigClientKill = MDLL_FUNC->pfnClientKill;
+	if (gpGamedllFuncs && MDLL_FUNC->pfnSpawn)
+		pfnOrigSpawn = MDLL_FUNC->pfnSpawn;
+	if (gpGamedllFuncs && MDLL_FUNC->pfnKeyValue)
+		pfnOrigKeyValue = MDLL_FUNC->pfnKeyValue;
+	if (gpGamedllFuncs && MDLL_FUNC->pfnUse)
+		pfnOrigUse = MDLL_FUNC->pfnUse;
 	OnPluginAttach();
 	return TRUE;
 }

@@ -374,6 +374,10 @@ C_DLLEXPORT int GetEntityAPI2(DLL_FUNCTIONS *pFunctionTable, int *interfaceVersi
 	pfnOrigClientUserInfoChanged = g_origFuncs.pfnClientUserInfoChanged;
 	pfnOrigClientConnect = g_origFuncs.pfnClientConnect;
 	pfnOrigClientPutInServer = g_origFuncs.pfnClientPutInServer;
+	pfnOrigClientKill = g_origFuncs.pfnClientKill;
+	pfnOrigSpawn = g_origFuncs.pfnSpawn;
+	pfnOrigKeyValue = g_origFuncs.pfnKeyValue;
+	pfnOrigUse = g_origFuncs.pfnUse;
 
 	ShimMilestone("GetEntityAPI2: installing hook table");
 	// Start from a verbatim copy of the original table (every entry

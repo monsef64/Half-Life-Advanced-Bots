@@ -66,10 +66,11 @@ struct Config {
 	bool navAutobuild;
 	bool autocfg;
 	bool crowbarThrow;
+	bool gargantua; // keep a gargantua up (auto-spawn when 1)
 	Config()
 		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
 		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
-		  navAutobuild(true), autocfg(true), crowbarThrow(true) {}
+		  navAutobuild(true), autocfg(true), crowbarThrow(true), gargantua(false) {}
 };
 
 struct CvarDef {
@@ -82,10 +83,11 @@ const CvarDef kCvarDefs[] = {
 	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
 	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
 	{ "hlab_autocfg", "1" },    { "hlab_crowbar_throw", "1" },
+	{ "hlab_gargantua", "0" },
 };
 const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
-cvar_t g_cvarStorage[16];
-char g_cvarStrings[16][24];
+cvar_t g_cvarStorage[20];
+char g_cvarStrings[20][24];
 
 struct NameEntry { char name[32]; };
 enum ChatCategory { CH_SPAWN = 0, CH_KILL, CH_DEATH, CH_FIRST, CH_GREET, CH_COUNT };
@@ -170,8 +172,10 @@ struct EngineBotWorld : IBotWorld {
 
 struct ThrownProp {
 	edict_t *ent;
+	edict_t *owner;   // who threw it (kill credit)
+	bool damaging;    // straight flight + contact damage
 	float expiresAt;
-	ThrownProp() : ent(NULL), expiresAt(0) {}
+	ThrownProp() : ent(NULL), owner(NULL), damaging(false), expiresAt(0) {}
 };
 
 struct EngineState {
@@ -197,7 +201,9 @@ struct EngineState {
 	Vec<ChatEntry> chatLines;
 	Vec<PickupEnt> pickups;
 	Vec<NoiseEvent> noises;
-	Vec<ThrownProp> thrownProps; // cosmetic crowbar-toss props
+	Vec<ThrownProp> thrownProps; // thrown crowbars (damaging or cosmetic)
+	edict_t *gargEnt;            // live gargantua, NULL when none
+	float nextGargCheckAt;       // spawn/enemy-refresh throttle
 	bool prevFiring[64];
 	bool prevAttack2[64]; // human crowbar-toss edge detection
 	float nextPlayerThrowAt[64];
@@ -207,7 +213,8 @@ struct EngineState {
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
-		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0)
+		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
+		  gargEnt(NULL), nextGargCheckAt(0.0f)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -252,6 +259,7 @@ void ReadCvars()
 	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
 	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
 	c.crowbarThrow = CvarFloat("hlab_crowbar_throw", 1.0f) != 0.0f;
+	c.gargantua = CvarFloat("hlab_gargantua", 0.0f) != 0.0f;
 }
 
 float EffectiveSkill()
@@ -1096,6 +1104,8 @@ void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
 	}
 }
 
+bool GargantuaAlive(); // defined with the gargantua helpers below
+
 void BuildSense(BotRecord &rec, BotSense &sense)
 {
 	edict_t *ent = rec.ent;
@@ -1128,7 +1138,40 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 	sense.enemyCount = 0;
 	float myEyeArr[3];
 	ToArr(sense.eyePos, myEyeArr);
-	for (int i = 1; i <= g_state.maxClients && i < 64 && sense.enemyCount < 16; i++) {
+	// Gargantua event: while one is up, players are NOT targets at
+	// all.  Everyone ignores each other and goes for the gargantua,
+	// reported in slot 0 (the brain treats index 0 as FOV-exempt).
+	bool gargUp = GargantuaAlive();
+	if (gargUp) {
+		sense.gargActive = true;
+		sense.gargPos = ToVec(g_state.gargEnt->v.origin);
+		EnemySense &ge = sense.enemies[0];
+		ge = EnemySense();
+		ge.index = 0;
+		ge.pos = sense.gargPos;
+		ge.eyePos = sense.gargPos + Vec3(0, 0, 100);
+		ge.velocity = ToVec(g_state.gargEnt->v.velocity);
+		ge.alive = true;
+		ge.health = g_state.gargEnt->v.health;
+		ge.weapon = WID_NONE;
+		ge.firing = false;
+		ge.dist = Distance(sense.eyePos, ge.eyePos);
+		ge.visible = false;
+		if (ge.dist <= 4200.0f) {
+			if (sense.now >= rec.losNext[0]) {
+				float theirEye[3];
+				ToArr(ge.eyePos, theirEye);
+				TraceResult tr;
+				memset(&tr, 0, sizeof(tr));
+				g_engfuncs.pfnTraceLine(myEyeArr, theirEye, TRUE, ent, &tr);
+				rec.losCache[0] = tr.flFraction >= 0.99f;
+				rec.losNext[0] = sense.now + 0.1f;
+			}
+			ge.visible = rec.losCache[0];
+		}
+		sense.enemyCount = 1;
+	}
+	for (int i = 1; !gargUp && i <= g_state.maxClients && i < 64 && sense.enemyCount < 16; i++) {
 		if (i == rec.index) continue;
 		edict_t *e = ClientEnt(i);
 		if (!GlobalIsClient(e, i)) continue;
@@ -1483,6 +1526,9 @@ void CmdStatus()
 	Log("map=%s nav=%s bots=%d humans=%d",
 		g_state.mapName, g_state.navReady ? "ready" : "NOT READY",
 		CountClients(true), CountClients(false));
+	Log("gargantua=%s (auto=%d) crowbar_throw=%d",
+		GargantuaAlive() ? "UP" : "off", cfg.gargantua ? 1 : 0,
+		cfg.crowbarThrow ? 1 : 0);
 	for (int i = 1; i < 64; i++) {
 		BotRecord *rec = g_bots[i];
 		if (!rec) continue;
@@ -1547,6 +1593,320 @@ void CmdBotSkill()
 	Log("bot \"%s\" skill override -> %.0f.", rec->name, rec->skillOverride);
 }
 
+
+// ------------------------------------------------- gargantua + crowbar damage
+// A live gargantua (spawned by hlab_garg / hlab_gargantua 1) flips
+// the whole server into boss mode: BuildSense withholds every other
+// player and puts the gargantua in enemy slot 0, so bots ignore each
+// other and converge on it.  Thrown crowbars hurt for real: players
+// via direct health + the game's own ClientKill (kill credited to
+// the thrower), the gargantua via a point env_explosion (the only
+// plugin-reachable route into the monster's TakeDamage/Killed).
+
+bool GargantuaAlive()
+{
+	edict_t *g = g_state.gargEnt;
+	return g && !g->free && g->v.health > 0.0f;
+}
+
+bool PointInExpandedBox(const Vec3 &p, edict_t *e, float pad)
+{
+	if (!e || e->free) return false;
+	Vec3 org = ToVec(e->v.origin);
+	Vec3 mn = ToVec(e->v.mins);
+	Vec3 mx = ToVec(e->v.maxs);
+	if (mn.x == 0.0f && mn.y == 0.0f && mn.z == 0.0f &&
+	    mx.x == 0.0f && mx.y == 0.0f && mx.z == 0.0f) {
+		int idx = EntIndex(e);
+		if (idx < 1 || idx >= 64) return false; // no hull known
+		mn = Vec3(-16, -16, -36);
+		mx = Vec3(16, 16, 36);
+	}
+	return p.x >= org.x + mn.x - pad && p.x <= org.x + mx.x + pad &&
+	       p.y >= org.y + mn.y - pad && p.y <= org.y + mx.y + pad &&
+	       p.z >= org.z + mn.z - pad && p.z <= org.z + mx.z + pad;
+}
+
+void DamagePlayerByCrowbar(edict_t *target, edict_t *owner, int dmg)
+{
+	if (!target || target->free || !owner || owner->free || target == owner) return;
+	if (!ClientAlive(&target->v)) return;
+	target->v.dmg_inflictor = owner;
+	target->v.health -= (float)dmg;
+	target->v.dmg_take = (float)dmg;
+	if (target->v.health <= 0.0f) {
+		// Lethal: credit the thrower, then let the game run its
+		// normal death path (death anim, notice, respawn).
+		owner->v.frags += 1.0f;
+		if (pfnOrigClientKill) pfnOrigClientKill(target);
+	}
+}
+
+// env_explosion with a small radius, owner-attributed.  Used for
+// crowbar hits on the gargantua (monster TakeDamage/Killed).
+void ExplodeAtForDamage(const Vec3 &pos, edict_t *owner, int magnitude)
+{
+	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString ||
+	    !pfnOrigSpawn || !pfnOrigKeyValue || !pfnOrigUse) return;
+	edict_t *boom = g_engfuncs.pfnCreateNamedEntity(
+		g_engfuncs.pfnAllocString("env_explosion"));
+	if (!boom || boom->free) return;
+	float o[3];
+	ToArr(pos, o);
+	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(boom, o);
+	else memcpy(boom->v.origin, o, sizeof(o));
+	char buf[16];
+	sprintf(buf, "%d", magnitude);
+	KeyValueData kvd;
+	memset(&kvd, 0, sizeof(kvd));
+	kvd.szClassName = "env_explosion";
+	kvd.szKeyName = "iMagnitude";
+	kvd.szValue = buf;
+	pfnOrigKeyValue(boom, &kvd);
+	pfnOrigSpawn(boom);
+	boom->v.owner = owner;
+	pfnOrigUse(boom, owner); // detonates and removes itself
+}
+
+edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
+{
+	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString || !pfnOrigSpawn)
+		return NULL;
+	edict_t *g = g_engfuncs.pfnCreateNamedEntity(
+		g_engfuncs.pfnAllocString("monster_gargantua"));
+	if (!g || g->free) return NULL;
+	float o[3];
+	ToArr(pos, o);
+	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
+	else memcpy(g->v.origin, o, sizeof(o));
+	g->v.angles[0] = 0.0f;
+	g->v.angles[1] = yaw;
+	g->v.angles[2] = 0.0f;
+	pfnOrigSpawn(g); // DispatchSpawn -> CGargantua::Spawn()
+	g->v.health = 900.0f;
+	g->v.max_health = 900.0f;
+	// Snap to the requested spot in case Spawn repositioned it.
+	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
+	else memcpy(g->v.origin, o, sizeof(o));
+	return g;
+}
+
+// Helicopter/nuke anchor: on crossfire the Apache's entities mark the
+// pad.  Fallbacks: env_explosion spots, then the player-spawn
+// centroid (yaw faces that centroid).
+bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw)
+{
+	outPos = Vec3(0, 0, 0);
+	outYaw = 0.0f;
+	int total = g_engfuncs.pfnNumberOfEntities ? g_engfuncs.pfnNumberOfEntities()
+	                                           : g_state.edictCount;
+	if (total <= 0 || !g_engfuncs.pfnPEntityOfEntIndex) return false;
+	bool haveExplosion = false;
+	Vec3 explosionPos(0, 0, 0);
+	Vec3 spawnSum(0, 0, 0);
+	int spawnCount = 0;
+	for (int i = 1; i <= total; i++) {
+		edict_t *e = g_engfuncs.pfnPEntityOfEntIndex(i);
+		if (!e || e->free) continue;
+		const char *cn = Sz(e->v.classname);
+		const char *tn = Sz(e->v.targetname);
+		if (StrContainsCI(cn, "apache") || StrContainsCI(cn, "heli") ||
+		    StrContainsCI(tn, "heli") || StrContainsCI(cn, "nuke") ||
+		    StrContainsCI(tn, "nuke")) {
+			outPos = ToVec(e->v.origin);
+			outYaw = e->v.angles[1];
+			return true;
+		}
+		if (!haveExplosion && StrContainsCI(cn, "env_explosion")) {
+			explosionPos = ToVec(e->v.origin);
+			haveExplosion = true;
+		}
+		if (StrContainsCI(cn, "info_player_start") ||
+		    StrContainsCI(cn, "info_player_deathmatch") ||
+		    StrContainsCI(cn, "info_player_teamplay")) {
+			Vec3 p = ToVec(e->v.origin);
+			spawnSum.x += p.x; spawnSum.y += p.y; spawnSum.z += p.z;
+			spawnCount++;
+		}
+	}
+	Vec3 centroid = spawnCount > 0 ? spawnSum * (1.0f / (float)spawnCount)
+	                               : Vec3(0, 0, 0);
+	if (haveExplosion) {
+		outPos = explosionPos;
+		Vec3 d = centroid - outPos;
+		outYaw = atan2f(d.y, d.x) * 57.29578f;
+		return true;
+	}
+	if (spawnCount > 0) {
+		outPos = centroid;
+		outYaw = 0.0f;
+		return true;
+	}
+	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
+		outPos = ToVec(e->v.origin);
+		outPos.z += 36.0f;
+		return true;
+	}
+	return false;
+}
+
+bool SpawnGargantuaEvent()
+{
+	if (GargantuaAlive()) return true;
+	Vec3 pos;
+	float yaw = 0.0f;
+	if (!FindGargantuaAnchor(pos, yaw)) {
+		Log("hlab_garg: no spawn anchor found on this map.");
+		return false;
+	}
+	edict_t *g = SpawnGargantuaAt(pos, yaw);
+	if (!g) {
+		Log("hlab_garg: monster_gargantua spawn failed (missing engine/game entry points?).");
+		return false;
+	}
+	g_state.gargEnt = g;
+	g_state.nextGargCheckAt = 0.0f;
+	Log("A GARGANTUA has appeared at the helicopter pad! Everyone get it!");
+	return true;
+}
+
+float WrapAngle180(float a)
+{
+	while (a > 180.0f) a -= 360.0f;
+	while (a < -180.0f) a += 360.0f;
+	return a;
+}
+
+void UpdateGargantua(float now)
+{
+	edict_t *g = g_state.gargEnt;
+	if (g && (g->free || g->v.health <= 0.0f)) {
+		if (!g->free) Log("The gargantua is down!");
+		g_state.gargEnt = NULL;
+		g = NULL;
+	}
+	if (!g) {
+		// Auto mode: keep one up while hlab_gargantua is 1.
+		if (g_state.cfg.gargantua && g_state.mapActive && g_state.cfg.enable &&
+		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f) {
+			g_state.nextGargCheckAt = now + 5.0f;
+			bool anyAlive = false;
+			for (int i = 1; i <= g_state.maxClients && i < 64 && !anyAlive; i++) {
+				edict_t *e = ClientEnt(i);
+				anyAlive = GlobalIsClient(e, i) && ClientAlive(&e->v);
+			}
+			if (anyAlive) SpawnGargantuaEvent();
+		}
+		return;
+	}
+	// Point its enemy at the nearest living player so the built-in
+	// monster AI chases and attacks on its own.  Refresh a few
+	// times a second; turn it toward the target at a bounded rate
+	// (its own yaw-speed logic takes over once in combat).
+	if (now < g_state.nextGargCheckAt) return;
+	g_state.nextGargCheckAt = now + 0.3f;
+	Vec3 gargPos = ToVec(g->v.origin);
+	edict_t *best = NULL;
+	float bestDist2 = 1e18f;
+	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
+		Vec3 p = ToVec(e->v.origin);
+		float dx = p.x - gargPos.x, dy = p.y - gargPos.y, dz = p.z - gargPos.z;
+		float d2 = dx * dx + dy * dy + dz * dz;
+		if (d2 < bestDist2) { bestDist2 = d2; best = e; }
+	}
+	if (!best) return;
+	g->v.enemy = best;
+	Vec3 tp = ToVec(best->v.origin);
+	float wantYaw = atan2f(tp.y - gargPos.y, tp.x - gargPos.x) * 57.29578f;
+	float diff = WrapAngle180(wantYaw - g->v.angles[1]);
+	float step = diff;
+	const float maxTurn = 90.0f; // per 0.3s refresh -> brisk but not twitchy
+	if (step > maxTurn) step = maxTurn;
+	if (step < -maxTurn) step = -maxTurn;
+	g->v.angles[1] += step;
+}
+
+void UpdateThrownProps(float now)
+{
+	float dt = gpGlobals ? gpGlobals->frametime : 0.01f;
+	if (dt < 0.001f) dt = 0.001f;
+	if (dt > 0.05f) dt = 0.05f;
+	for (int i = g_state.thrownProps.Size() - 1; i >= 0; i--) {
+		ThrownProp &tp = g_state.thrownProps[i];
+		edict_t *prop = tp.ent;
+		if (!prop || prop->free) {
+			g_state.thrownProps.RemoveSwap(i);
+			continue;
+		}
+		if (now >= tp.expiresAt) {
+			if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(prop);
+			g_state.thrownProps.RemoveSwap(i);
+			continue;
+		}
+		if (!tp.damaging) continue; // cosmetic props ride engine physics
+		Vec3 org = ToVec(prop->v.origin);
+		Vec3 vel = ToVec(prop->v.velocity);
+		vel.z -= 800.0f * 0.02f * dt; // essentially straight, hair of droop
+		Vec3 nw = org + vel * dt;
+		bool consumed = false;
+		// Contact first (clients, then the gargantua).
+		for (int s = 1; s <= g_state.maxClients && s < 64 && !consumed; s++) {
+			edict_t *tgt = ClientEnt(s);
+			if (!GlobalIsClient(tgt, s) || tgt == tp.owner) continue;
+			if (!ClientAlive(&tgt->v)) continue;
+			if (PointInExpandedBox(nw, tgt, 8.0f)) {
+				DamagePlayerByCrowbar(tgt, tp.owner, 25);
+				consumed = true;
+			}
+		}
+		if (!consumed && GargantuaAlive() &&
+		    PointInExpandedBox(nw, g_state.gargEnt, 10.0f)) {
+			ExplodeAtForDamage(nw, tp.owner, 35);
+			consumed = true;
+		}
+		if (!consumed && g_engfuncs.pfnTraceLine) {
+			// Wall / world stop.
+			float a[3], b[3];
+			ToArr(org, a);
+			ToArr(nw, b);
+			TraceResult tr;
+			memset(&tr, 0, sizeof(tr));
+			g_engfuncs.pfnTraceLine(a, b, TRUE, prop, &tr);
+			if (tr.flFraction < 1.0f) {
+				nw = ToVec(tr.vecEndPos);
+				consumed = true;
+			}
+		}
+		float o[3];
+		ToArr(nw, o);
+		memcpy(prop->v.origin, o, sizeof(o));
+		float vv[3];
+		ToArr(vel, vv);
+		memcpy(prop->v.velocity, vv, sizeof(vv));
+		prop->v.angles[0] += 420.0f * dt; // end-over-end tumble
+		prop->v.angles[1] += 90.0f * dt;
+		if (consumed) {
+			if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(prop);
+			g_state.thrownProps.RemoveSwap(i);
+		}
+	}
+}
+
+void CmdGarg()
+{
+	ReadCvars();
+	if (GargantuaAlive()) {
+		Log("hlab_garg: a gargantua is already up (health %.0f).",
+		    g_state.gargEnt->v.health);
+		return;
+	}
+	SpawnGargantuaEvent();
+}
+
 void CmdReload()
 {
 	// Re-exec the addon config and reload name/chat assets.
@@ -1574,6 +1934,7 @@ void RegisterServerCommands()
 	g_engfuncs.pfnAddServerCommand("hlab_setskill", CmdSetSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_botskill", CmdBotSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_reload", CmdReload);
+	g_engfuncs.pfnAddServerCommand("hlab_garg", CmdGarg);
 	g_state.cmdsRegistered = true;
 }
 
@@ -1642,6 +2003,10 @@ void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
 qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
 	const char *address, char rejectReason[128]) = NULL;
 void (*pfnOrigClientPutInServer)(edict_t *ent) = NULL;
+void (*pfnOrigClientKill)(edict_t *ent) = NULL;
+int (*pfnOrigSpawn)(edict_t *ent) = NULL;
+void (*pfnOrigKeyValue)(edict_t *ent, KeyValueData *pkvd) = NULL;
+void (*pfnOrigUse)(edict_t *entUsed, edict_t *entOther) = NULL;
 
 // ------------------------------------------------------------- logging
 void Log(const char *fmt, ...)
@@ -1698,6 +2063,9 @@ void OnServerActivate(int edictCount, int maxClients)
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
 	g_state.mapActive = true;
 	g_state.firstBloodDone = false;
+	g_state.gargEnt = NULL;
+	g_state.nextGargCheckAt = 0.0f;
+	g_state.thrownProps.Clear();
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
 	g_state.mapActivatedAt = gpGlobals->time;
@@ -1710,6 +2078,8 @@ void OnServerDeactivate()
 	// Remember how many bots were here so the next map/restart can
 	// bring the same crowd back (manual mode included).
 	g_state.rememberedBotCount = CountClients(true);
+	g_state.gargEnt = NULL;
+	g_state.thrownProps.Clear();
 	ClearAllRecords();
 	g_state.mapActive = false;
 	g_state.navReady = false;
@@ -1791,7 +2161,10 @@ bool UpdateCrowbarThrow(BotRecord &rec, const BotSense &sense, BotCmd &cmd)
 	return true; // spawn the prop this frame
 }
 
-void TossCrowbarProp(edict_t *ent)
+// Straight along the aim (no lobbed arc).  Damaging props are
+// integrated by UpdateThrownProps (MOVETYPE_NONE so the engine does
+// not fight us) and hurt on contact, credited to the thrower.
+void TossCrowbarProp(edict_t *ent, bool damaging)
 {
 	if (!ent || ent->free || !g_engfuncs.pfnCreateEntity || !g_engfuncs.pfnModelIndex) return;
 	int modelIndex = g_engfuncs.pfnModelIndex("models/w_crowbar.mdl");
@@ -1805,25 +2178,28 @@ void TossCrowbarProp(edict_t *ent)
 	if (g_engfuncs.pfnAllocString)
 		prop->v.classname = g_engfuncs.pfnAllocString("hlab_thrown_crowbar");
 	prop->v.modelindex = modelIndex;
-	prop->v.movetype = MOVETYPE_TOSS;
+	prop->v.movetype = MOVETYPE_NONE;
 	prop->v.solid = SOLID_NOT;
+	prop->v.owner = ent;
 	float o[3];
 	ToArr(org, o);
 	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(prop, o);
 	else memcpy(prop->v.origin, o, sizeof(o));
-	Vec3 vel = fwd * 560.0f;
-	vel.z += 260.0f;
+	Vec3 vel = fwd * (damaging ? 950.0f : 620.0f);
 	float v[3];
 	ToArr(vel, v);
 	memcpy(prop->v.velocity, v, sizeof(v));
-	prop->v.avelocity[0] = g_state.rng.Range(-720.0f, 720.0f);
-	prop->v.avelocity[1] = g_state.rng.Range(-720.0f, 720.0f);
-	prop->v.avelocity[2] = g_state.rng.Range(-720.0f, 720.0f);
-	prop->v.angles[0] = g_state.rng.Range(0.0f, 360.0f);
+	prop->v.avelocity[0] = 0.0f;
+	prop->v.avelocity[1] = 0.0f;
+	prop->v.avelocity[2] = 0.0f;
+	prop->v.angles[0] = 0.0f;
 	prop->v.angles[1] = ent->v.v_angle[1];
+	prop->v.angles[2] = 0.0f;
 	ThrownProp tp;
 	tp.ent = prop;
-	tp.expiresAt = gpGlobals->time + 25.0f;
+	tp.owner = ent;
+	tp.damaging = damaging;
+	tp.expiresAt = gpGlobals->time + (damaging ? 6.0f : 25.0f);
 	g_state.thrownProps.Push(tp);
 	while (g_state.thrownProps.Size() > 12) {
 		edict_t *old = g_state.thrownProps[0].ent;
@@ -1831,7 +2207,7 @@ void TossCrowbarProp(edict_t *ent)
 			g_engfuncs.pfnRemoveEntity(old);
 		g_state.thrownProps.RemoveAt(0);
 	}
-	LogDebug("bot tossed a crowbar (slot %d)", EntIndex(ent));
+	LogDebug("tossed a crowbar (slot %d, damaging=%d)", EntIndex(ent), damaging ? 1 : 0);
 }
 
 void BotThinkFrame(BotRecord &rec)
@@ -1852,7 +2228,7 @@ void BotThinkFrame(BotRecord &rec)
 	rec.brain->Think(sense, world, cmd);
 	if (sense.alive) {
 		if (UpdateCrowbarThrow(rec, sense, cmd))
-			TossCrowbarProp(rec.ent);
+			TossCrowbarProp(rec.ent, true);
 		ApplyCmd(rec, cmd);
 	} else {
 		// Dead: still feed a NEUTRAL usercmd every frame.  For fake
@@ -1914,7 +2290,7 @@ void OnPlayerPreThink(edict_t *ent)
 	float now = gpGlobals ? gpGlobals->time : 0.0f;
 	if (now < g_state.nextPlayerThrowAt[index]) return;
 	g_state.nextPlayerThrowAt[index] = now + 1.5f;
-	TossCrowbarProp(ent);
+	TossCrowbarProp(ent, true);
 }
 
 void OnStartFrame()
@@ -1933,16 +2309,8 @@ void OnStartFrame()
 	// from the engine, so without this they stand at the world
 	// origin forever even after a successful PutInServer.
 	if (g_state.mapActive && g_engfuncs.pfnRunPlayerMove) {
-		// Expire cosmetic thrown crowbars.
-		for (int i = g_state.thrownProps.Size() - 1; i >= 0; i--) {
-			ThrownProp &tp = g_state.thrownProps[i];
-			if (!tp.ent || tp.ent->free) {
-				g_state.thrownProps.RemoveSwap(i);
-			} else if (now >= tp.expiresAt) {
-				if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(tp.ent);
-				g_state.thrownProps.RemoveSwap(i);
-			}
-		}
+		UpdateThrownProps(now);
+		UpdateGargantua(now);
 		for (int i = 1; i < 64; i++) {
 			BotRecord *rec = g_bots[i];
 			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;

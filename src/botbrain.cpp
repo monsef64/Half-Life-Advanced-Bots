@@ -305,6 +305,17 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 	}
 
 	// -- better weapon ---------------------------------------------------
+	// -- gargantua hunt -------------------------------------------------
+	// While a gargantua is up, everyone goes for it: path to its last
+	// known position even without line of sight (engagement takes
+	// over once visible).  The adapter also withholds other players
+	// from sense entirely, so bots ignore each other until it dies.
+	if (sense.gargActive && m_targetIndex != 0) {
+		SetPathGoal(sense, world, sense.gargPos, GOAL_HUNT);
+		m_nextDecision = m_now + 0.8f;
+		return;
+	}
+
 	float ownedBest = 0;
 	bool hasUsableGun = false; // owned non-crowbar weapon with ammo
 	for (int w = WID_CROWBAR; w < WID_COUNT; w++) {
@@ -915,7 +926,10 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		if (!e.visible) continue;
 		Vec3 to = Normalize(e.eyePos - sense.eyePos);
 		float angle = (float)acos((double)Clamp(Dot(fwd, to), -1.0f, 1.0f)) * kRadToDeg;
-		bool inFov = angle <= halfFov || e.dist < 280.0f || e.index == m_targetIndex;
+		// Gargantua (index 0) is always a valid target - bots
+		// turn to it even from behind instead of ignoring it.
+		bool inFov = angle <= halfFov || e.dist < 280.0f ||
+			e.index == m_targetIndex || e.index == 0;
 		if (!inFov) continue;
 		float score = e.dist;
 		if (e.firing) score -= 180.0f;

@@ -169,7 +169,8 @@ All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
 | `hlab_join_delay` | `2.5` | Seconds between bot joins (natural staggered entry). |
 | `hlab_reserve` | `2` | Slots always kept free for human players. |
 | `hlab_chat` | `1` | Bot chat lines on/off. |
-| `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. |
+| `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. Thrown crowbars fly straight along the aim and damage on contact; a lethal hit is credited to the thrower. |
+| `hlab_gargantua` | `0` | Gargantua event: `1` keeps a gargantua up (spawns at the helicopter/nuke anchor). While it lives, bots ignore each other and hunt it; the gargantua chases and attacks everyone. |
 | `hlab_nav_autobuild` | `1` | Auto-build the navgraph on first map load. `0` = use `hlab_nav_rebuild`. |
 | `hlab_autocfg` | `1` | Execute `addons/hlab/hlab.cfg` once at startup. |
 | `hlab_debug` | `0` | Verbose logging (joins, nav builds, skill changes). |
@@ -198,6 +199,7 @@ hlab_join_delay 1.5
 | `hlab_nav_info` | Navgraph statistics for the current map. |
 | `hlab_nav_rebuild` | Rebuild the navgraph for the current map from scratch. |
 | `hlab_reload` | Re-exec `hlab.cfg`, reload names/chat banks. |
+| `hlab_garg` | Spawn a gargantua at the map's helicopter/nuke anchor (crossfire's pad). Bots abandon each other and hunt it until it dies. |
 
 In-game, players can type `hlab_status` / `hlab_help` in their console
 for a short bot summary. Bot administration is server-console/RCON only.
