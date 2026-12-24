@@ -170,7 +170,7 @@ All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
 | `hlab_reserve` | `2` | Slots always kept free for human players. |
 | `hlab_chat` | `1` | Bot chat lines on/off. |
 | `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. Thrown crowbars fly straight along the aim and damage on contact; a lethal hit is credited to the thrower. |
-| `hlab_gargantua` | `0` | Gargantua event: `1` keeps a gargantua up (spawns at the helicopter/nuke anchor). While it lives, bots ignore each other and hunt it; the gargantua chases and attacks everyone. Like vanilla, bullets barely scratch it (99% resist) - RPGs, gauss/egon and explosives hurt; bots prefer those weapons while it's up. |
+| `hlab_gargantua` | `1` | Gargantua event (on by default): a gargantua spawns on every map start at the helicopter/nuke anchor; set `0` for manual `hlab_garg` spawning only. While it lives, bots ignore each other and hunt it; the gargantua chases and attacks everyone. Like vanilla, bullets barely scratch it (99% resist) - RPGs, gauss/egon and explosives hurt; bots prefer those weapons while it's up. |
 | `hlab_nav_autobuild` | `1` | Auto-build the navgraph on first map load. `0` = use `hlab_nav_rebuild`. |
 | `hlab_autocfg` | `1` | Execute `addons/hlab/hlab.cfg` once at startup. |
 | `hlab_debug` | `0` | Verbose logging (joins, nav builds, skill changes). |

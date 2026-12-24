@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24d"
+#define HLAB_BUILD_STAMP "2026-12-24e"
 
 namespace {
 
@@ -74,7 +74,7 @@ struct Config {
 	Config()
 		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
 		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
-		  navAutobuild(true), autocfg(true), crowbarThrow(true), gargantua(false) {}
+		  navAutobuild(true), autocfg(true), crowbarThrow(true), gargantua(true) {}
 };
 
 struct CvarDef {
@@ -87,7 +87,7 @@ const CvarDef kCvarDefs[] = {
 	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
 	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
 	{ "hlab_autocfg", "1" },    { "hlab_crowbar_throw", "1" },
-	{ "hlab_gargantua", "0" },
+	{ "hlab_gargantua", "1" },
 };
 const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
 cvar_t g_cvarStorage[20];
@@ -267,7 +267,7 @@ void ReadCvars()
 	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
 	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
 	c.crowbarThrow = CvarFloat("hlab_crowbar_throw", 1.0f) != 0.0f;
-	c.gargantua = CvarFloat("hlab_gargantua", 0.0f) != 0.0f;
+	c.gargantua = CvarFloat("hlab_gargantua", 1.0f) != 0.0f;
 }
 
 float EffectiveSkill()
@@ -1965,16 +1965,12 @@ void UpdateGargantua(float now)
 			g_state.gargQueued = false;
 			SpawnGargantuaEvent();
 		}
-		// Auto mode: keep one up while hlab_gargantua is 1.
+		// Auto mode (default on): keep one up - spawn shortly
+		// after every map start, respawn after it dies.
 		if (g_state.cfg.gargantua && g_state.mapActive && g_state.cfg.enable &&
 		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f) {
 			g_state.nextGargCheckAt = now + 5.0f;
-			bool anyAlive = false;
-			for (int i = 1; i <= g_state.maxClients && i < 64 && !anyAlive; i++) {
-				edict_t *e = ClientEnt(i);
-				anyAlive = GlobalIsClient(e, i) && ClientAlive(&e->v);
-			}
-			if (anyAlive) SpawnGargantuaEvent();
+			SpawnGargantuaEvent();
 		}
 		return;
 	}
