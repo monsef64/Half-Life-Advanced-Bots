@@ -536,6 +536,85 @@ static void TestBrainCombat()
 	}
 }
 
+static void TestBrainEmptyWeaponSwitch()
+{
+	NavGraph graph = MakeGridGraph(12, 12, 100.0f);
+	FakeWorld world;
+	world.graph = &graph;
+
+	{
+		// MP5+Glock share one believed 9mm pool.  Once the estimate
+		// is spent firing, the bot must abandon the dry guns for the
+		// crowbar instead of clicking forever.  (The harness never
+		// actually switches currentWeapon, so we watch the commands.)
+		Bot bot;
+		Rng prng(21);
+		bot.Init(1, "DryBot", 50.0f, prng);
+		bool sawCrowbarCmd = false;
+		bool firedAfterDry = false;
+		for (int frame = 0; frame < 600; frame++) {
+			BotSense s;
+			FillBaseSense(s, frame * 0.05f, Vec3(500, 500, 36));
+			s.viewYaw = 0.0f;
+			s.weaponsMask = (1 << WID_CROWBAR) | (1 << WID_MP5) | (1 << WID_GLOCK);
+			s.currentWeapon = WID_MP5;
+			EnemySense &e = s.enemies[0];
+			e.index = 2;
+			e.alive = true;
+			e.visible = true;
+			e.pos = Vec3(700, 500, 36);
+			e.eyePos = Vec3(700, 500, 70);
+			e.velocity = Vec3(0, 0, 0);
+			e.dist = 200.0f;
+			e.health = 100;
+			e.weapon = WID_MP5;
+			e.firing = false;
+			s.enemyCount = 1;
+			BotCmd cmd;
+			bot.Think(s, world, cmd);
+			if (cmd.weaponCmd[0] && StrEqual(cmd.weaponCmd, "weapon_crowbar"))
+				sawCrowbarCmd = true;
+			if (sawCrowbarCmd && (cmd.buttons & IN_ATTACK))
+				firedAfterDry = true;
+		}
+		CHECK(sawCrowbarCmd, "bot abandons dry guns for the crowbar");
+		CHECK(!firedAfterDry, "bot stops firing the dry gun after switching away");
+	}
+
+	{
+		// Dry shotgun, loaded Glock in the same inventory: switch to
+		// the weapon that still has believed ammo.
+		Bot bot;
+		Rng prng(22);
+		bot.Init(1, "DryShot", 50.0f, prng);
+		bool sawGlockCmd = false;
+		for (int frame = 0; frame < 600; frame++) {
+			BotSense s;
+			FillBaseSense(s, frame * 0.05f, Vec3(500, 500, 36));
+			s.viewYaw = 0.0f;
+			s.weaponsMask = (1 << WID_CROWBAR) | (1 << WID_GLOCK) | (1 << WID_SHOTGUN);
+			s.currentWeapon = WID_SHOTGUN;
+			EnemySense &e = s.enemies[0];
+			e.index = 2;
+			e.alive = true;
+			e.visible = true;
+			e.pos = Vec3(700, 500, 36);
+			e.eyePos = Vec3(700, 500, 70);
+			e.velocity = Vec3(0, 0, 0);
+			e.dist = 200.0f;
+			e.health = 100;
+			e.weapon = WID_MP5;
+			e.firing = false;
+			s.enemyCount = 1;
+			BotCmd cmd;
+			bot.Think(s, world, cmd);
+			if (cmd.weaponCmd[0] && StrEqual(cmd.weaponCmd, "weapon_glock"))
+				sawGlockCmd = true;
+		}
+		CHECK(sawGlockCmd, "bot switches dry shotgun to loaded glock");
+	}
+}
+
 static void TestBrainGoals()
 {
 	NavGraph graph = MakeGridGraph(12, 12, 100.0f);
@@ -629,6 +708,7 @@ int main()
 	TestNavGraph();
 	TestNavBuilder();
 	TestBrainCombat();
+	TestBrainEmptyWeaponSwitch();
 	TestBrainGoals();
 	printf("%d checks, %d failures\n", g_checks, g_failures);
 	return g_failures ? 1 : 0;

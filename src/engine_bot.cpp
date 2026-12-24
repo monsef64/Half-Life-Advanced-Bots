@@ -65,10 +65,11 @@ struct Config {
 	int debug;
 	bool navAutobuild;
 	bool autocfg;
+	bool crowbarThrow;
 	Config()
 		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
 		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
-		  navAutobuild(true), autocfg(true) {}
+		  navAutobuild(true), autocfg(true), crowbarThrow(true) {}
 };
 
 struct CvarDef {
@@ -80,7 +81,7 @@ const CvarDef kCvarDefs[] = {
 	{ "hlab_botquota", "-1" },    { "hlab_minbots", "0" },    { "hlab_maxbots", "10" },
 	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
 	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
-	{ "hlab_autocfg", "1" },
+	{ "hlab_autocfg", "1" },    { "hlab_crowbar_throw", "1" },
 };
 const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
 cvar_t g_cvarStorage[16];
@@ -133,12 +134,16 @@ struct BotRecord {
 	float lastChatAt;
 	float lastWeaponCmdAt; // stuffcmd throttle (see ApplyCmd)
 	int lastWeaponCmdWid;
+	float nextCrowbarThrowAt;
+	float crowbarThrowUntil; // IN_ATTACK2 hold deadline while tossing
+	Vec<char> pickupWasTaken; // per-pickup taken state (ammo credit)
 	BotRecord()
 		: ent(NULL), index(-1), brain(NULL), skillOverride(-1), appliedSkill(-999.0f),
 		  lastHealth(100), wasAlive(false), putInServer(false), joinedAt(0),
 		  lastThinkAt(0), nextPickupCheck(0), lastDamageAt(-1000), lastDamager(-1),
 		  lastKillSeen(-1000), lastChatAt(-100),
-		  lastWeaponCmdAt(-1000.0f), lastWeaponCmdWid(-1)
+		  lastWeaponCmdAt(-1000.0f), lastWeaponCmdWid(-1),
+		  nextCrowbarThrowAt(-1000.0f), crowbarThrowUntil(0.0f)
 	{
 		name[0] = 0;
 		memset(gainedAmmo, 0, sizeof(gainedAmmo));
@@ -161,6 +166,12 @@ struct EngineBotWorld : IBotWorld {
 	Vec3 NodePos(int node) const;
 	void BlockEdgeNear(const Vec3 &a, const Vec3 &b, float until);
 	bool LosClear(const Vec3 &a, const Vec3 &b) const;
+};
+
+struct ThrownProp {
+	edict_t *ent;
+	float expiresAt;
+	ThrownProp() : ent(NULL), expiresAt(0) {}
 };
 
 struct EngineState {
@@ -186,6 +197,7 @@ struct EngineState {
 	Vec<ChatEntry> chatLines;
 	Vec<PickupEnt> pickups;
 	Vec<NoiseEvent> noises;
+	Vec<ThrownProp> thrownProps; // cosmetic crowbar-toss props
 	bool prevFiring[64];
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
@@ -233,6 +245,7 @@ void ReadCvars()
 	c.debug = (int)CvarFloat("hlab_debug", 0.0f);
 	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
 	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
+	c.crowbarThrow = CvarFloat("hlab_crowbar_throw", 1.0f) != 0.0f;
 }
 
 float EffectiveSkill()
@@ -1055,12 +1068,25 @@ void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
 {
 	if (senseLike.now < rec.nextPickupCheck) return;
 	rec.nextPickupCheck = senseLike.now + 0.2f;
+	Vec<char> &wasTaken = rec.pickupWasTaken;
+	if (wasTaken.Size() != g_state.pickups.Size()) {
+		wasTaken.Clear();
+		for (int i = 0; i < g_state.pickups.Size(); i++)
+			wasTaken.Push(PickupTaken(g_state.pickups[i]) ? 1 : 0);
+	}
 	for (int i = 0; i < g_state.pickups.Size(); i++) {
 		const PickupEnt &p = g_state.pickups[i];
-		if (p.ammoPool < 0 || PickupTaken(p)) continue;
-		if (Distance2D(senseLike.pos, p.pos) > 60.0f) continue;
-		if (fabsf(senseLike.pos.z - p.pos.z) > 80.0f) continue;
-		rec.gainedAmmo[p.ammoPool] += DefaultAmmoGrant(p.ammoPool);
+		bool taken = PickupTaken(p);
+		// Credit exactly once per pickup cycle, at the moment the
+		// pickup disappears under us.  (Crediting by proximity every
+		// 0.2s inflated ammo estimates forever for pickups the bot
+		// merely stood near, so dry guns looked loaded.)
+		if (taken && !wasTaken[i] && p.ammoPool >= 0 &&
+			Distance2D(senseLike.pos, p.pos) < 80.0f &&
+			fabsf(senseLike.pos.z - p.pos.z) < 96.0f) {
+			rec.gainedAmmo[p.ammoPool] += DefaultAmmoGrant(p.ammoPool);
+		}
+		wasTaken[i] = taken ? 1 : 0;
 	}
 }
 
@@ -1219,7 +1245,11 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 
 void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
 {
-	if (!rec.ent) return;
+	if (!rec.ent || rec.ent->free) return;
+	// Never drive a corpse: PM movement + angle writes fight the
+	// game's death animation and corpse physics (the bugged death
+	// animation).  The game owns the body until respawn.
+	if (rec.ent->v.health <= 0.0f || rec.ent->v.deadflag != DEAD_NO) return;
 	float now = gpGlobals->time;
 	if (cmd.weaponCmd[0]) {
 		// pfnClientCommand is the engine stuffcmd path: the string
@@ -1580,6 +1610,7 @@ void ClearAllRecords()
 		CleanupRecord(i);
 	g_state.pickups.Free();
 	g_state.noises.Free();
+	g_state.thrownProps.Clear();
 	memset(g_state.prevFiring, 0, sizeof(g_state.prevFiring));
 }
 
@@ -1710,6 +1741,74 @@ bool OnClientCommand(edict_t *ent)
 // the engine calls PlayerPreThink in the middle of physics, after
 // this frame's movement was already decided, and some engine builds
 // skip PreThink for fake clients entirely.  StartFrame always runs.
+// Cosmetic crowbar toss: an idle crowbar bot occasionally
+// right-clicks (IN_ATTACK2) and flings a spinning crowbar prop.
+// The prop is a plain engine entity with the world crowbar model
+// (looked up, never precached - if the map lacks the model we
+// simply skip the prop), so no game spawn/precache hazards.  The
+// bot keeps its own crowbar; this is pure slapstick.
+bool UpdateCrowbarThrow(BotRecord &rec, const BotSense &sense, BotCmd &cmd)
+{
+	if (!g_state.cfg.crowbarThrow) return false;
+	float now = sense.now;
+	if (now < rec.crowbarThrowUntil) {
+		cmd.buttons |= 0x0800; // IN_ATTACK2 (right click)
+		return false;
+	}
+	if (sense.currentWeapon != WID_CROWBAR || cmd.engaging) return false;
+	if (now < rec.nextCrowbarThrowAt) return false;
+	for (int i = 0; i < sense.enemyCount; i++)
+		if (sense.enemies[i].visible && sense.enemies[i].alive) return false;
+	if (!g_state.rng.Chance(sense.frameDt * 0.025f)) return false; // ~every 40s idle
+	rec.crowbarThrowUntil = now + 0.18f;
+	rec.nextCrowbarThrowAt = now + g_state.rng.Range(18.0f, 45.0f);
+	cmd.buttons |= 0x0800; // IN_ATTACK2 (right click)
+	return true; // spawn the prop this frame
+}
+
+void TossCrowbarProp(edict_t *ent)
+{
+	if (!ent || ent->free || !g_engfuncs.pfnCreateEntity || !g_engfuncs.pfnModelIndex) return;
+	int modelIndex = g_engfuncs.pfnModelIndex("models/w_crowbar.mdl");
+	if (modelIndex <= 0) return; // not precached on this map; stay safe
+	edict_t *prop = g_engfuncs.pfnCreateEntity();
+	if (!prop || prop->free) return;
+	Vec3 eye = EyePosOf(ent);
+	Vec3 fwd = AngleVectors(ent->v.v_angle[0], ent->v.v_angle[1]);
+	Vec3 org = eye + fwd * 28.0f;
+	org.z -= 4.0f;
+	if (g_engfuncs.pfnAllocString)
+		prop->v.classname = g_engfuncs.pfnAllocString("hlab_thrown_crowbar");
+	prop->v.modelindex = modelIndex;
+	prop->v.movetype = MOVETYPE_TOSS;
+	prop->v.solid = SOLID_NOT;
+	float o[3];
+	ToArr(org, o);
+	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(prop, o);
+	else memcpy(prop->v.origin, o, sizeof(o));
+	Vec3 vel = fwd * 560.0f;
+	vel.z += 260.0f;
+	float v[3];
+	ToArr(vel, v);
+	memcpy(prop->v.velocity, v, sizeof(v));
+	prop->v.avelocity[0] = g_state.rng.Range(-720.0f, 720.0f);
+	prop->v.avelocity[1] = g_state.rng.Range(-720.0f, 720.0f);
+	prop->v.avelocity[2] = g_state.rng.Range(-720.0f, 720.0f);
+	prop->v.angles[0] = g_state.rng.Range(0.0f, 360.0f);
+	prop->v.angles[1] = ent->v.v_angle[1];
+	ThrownProp tp;
+	tp.ent = prop;
+	tp.expiresAt = gpGlobals->time + 25.0f;
+	g_state.thrownProps.Push(tp);
+	while (g_state.thrownProps.Size() > 12) {
+		edict_t *old = g_state.thrownProps[0].ent;
+		if (old && !old->free && g_engfuncs.pfnRemoveEntity)
+			g_engfuncs.pfnRemoveEntity(old);
+		g_state.thrownProps.RemoveAt(0);
+	}
+	LogDebug("bot tossed a crowbar (slot %d)", EntIndex(ent));
+}
+
 void BotThinkFrame(BotRecord &rec)
 {
 	if (!rec.brain || !rec.ent || rec.ent->free) return;
@@ -1726,7 +1825,13 @@ void BotThinkFrame(BotRecord &rec)
 	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
 	BotCmd cmd;
 	rec.brain->Think(sense, world, cmd);
-	ApplyCmd(rec, cmd);
+	if (sense.alive) {
+		if (UpdateCrowbarThrow(rec, sense, cmd))
+			TossCrowbarProp(rec.ent);
+		ApplyCmd(rec, cmd);
+	}
+	// Dead: no usercmd at all (see ApplyCmd) - the game plays the
+	// death animation and handles respawn on its own schedule.
 
 	// Chat reactions.
 	Bot *brain = rec.brain;
@@ -1757,7 +1862,7 @@ void OnPlayerPreThink(edict_t *ent)
 	BotRecord *rec = g_bots[index];
 	if (!rec || rec->ent != ent) return;
 	if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
-	MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
+	if (ent->v.health > 0) MarkBotFlags(ent); // spawn clears FL_FAKECLIENT; restore (not on corpses)
 }
 
 void OnStartFrame()
@@ -1776,10 +1881,20 @@ void OnStartFrame()
 	// from the engine, so without this they stand at the world
 	// origin forever even after a successful PutInServer.
 	if (g_state.mapActive && g_engfuncs.pfnRunPlayerMove) {
+		// Expire cosmetic thrown crowbars.
+		for (int i = g_state.thrownProps.Size() - 1; i >= 0; i--) {
+			ThrownProp &tp = g_state.thrownProps[i];
+			if (!tp.ent || tp.ent->free) {
+				g_state.thrownProps.RemoveSwap(i);
+			} else if (now >= tp.expiresAt) {
+				if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(tp.ent);
+				g_state.thrownProps.RemoveSwap(i);
+			}
+		}
 		for (int i = 1; i < 64; i++) {
 			BotRecord *rec = g_bots[i];
 			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;
-			MarkBotFlags(rec->ent);
+			if (ClientAlive(&rec->ent->v)) MarkBotFlags(rec->ent);
 			BotThinkFrame(*rec);
 		}
 	}
