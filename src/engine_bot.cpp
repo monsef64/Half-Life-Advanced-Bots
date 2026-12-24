@@ -1829,9 +1829,22 @@ void BotThinkFrame(BotRecord &rec)
 		if (UpdateCrowbarThrow(rec, sense, cmd))
 			TossCrowbarProp(rec.ent);
 		ApplyCmd(rec, cmd);
+	} else {
+		// Dead: still feed a NEUTRAL usercmd every frame.  For fake
+		// clients the game's PlayerPreThink - which plays the death
+		// animation and triggers respawn - only runs inside
+		// RunPlayerMove processing; skipping it freezes corpses
+		// mid-animation and they never respawn.  Carry the corpse's
+		// current angles untouched, no moves/buttons: the game
+		// animates/owns the body, we just keep its think clock
+		// ticking (like a real dead client's idle usercmds).
+		float msec = Clamp(sense.frameDt * 1000.0f, 1.0f, 100.0f);
+		float cur[3];
+		for (int i = 0; i < 3; i++) cur[i] = rec.ent->v.v_angle[i];
+		rec.lastThinkAt = sense.now;
+		g_engfuncs.pfnRunPlayerMove(rec.ent, cur, 0.0f, 0.0f, 0.0f, 0, 0,
+			(unsigned char)(int)msec);
 	}
-	// Dead: no usercmd at all (see ApplyCmd) - the game plays the
-	// death animation and handles respawn on its own schedule.
 
 	// Chat reactions.
 	Bot *brain = rec.brain;
@@ -1862,7 +1875,7 @@ void OnPlayerPreThink(edict_t *ent)
 	BotRecord *rec = g_bots[index];
 	if (!rec || rec->ent != ent) return;
 	if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
-	if (ent->v.health > 0) MarkBotFlags(ent); // spawn clears FL_FAKECLIENT; restore (not on corpses)
+	MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
 }
 
 void OnStartFrame()
@@ -1894,7 +1907,7 @@ void OnStartFrame()
 		for (int i = 1; i < 64; i++) {
 			BotRecord *rec = g_bots[i];
 			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;
-			if (ClientAlive(&rec->ent->v)) MarkBotFlags(rec->ent);
+			MarkBotFlags(rec->ent);
 			BotThinkFrame(*rec);
 		}
 	}
