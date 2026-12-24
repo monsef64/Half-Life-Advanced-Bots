@@ -115,6 +115,8 @@ void Bot::ResetForSpawn(const BotSense &sense)
 	m_aimErrTargetPitch = m_aimErrTargetYaw = 0;
 	m_nextDecision = sense.now;
 	m_unstuckPhase = 0;
+	m_doorWaitUntil = 0.0f;
+	m_doorNextPulseAt = 0.0f;
 	m_stuckTimer = 0;
 	m_prevHealth = sense.health;
 	m_justSpawned = true;
@@ -306,10 +308,13 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 
 	// -- better weapon ---------------------------------------------------
 	float ownedBest = 0;
+	bool hasUsableGun = false; // owned non-crowbar weapon with ammo
 	for (int w = WID_CROWBAR; w < WID_COUNT; w++) {
 		if (!(sense.weaponsMask & (1 << w))) continue;
 		const WeaponInfo *wi = GetWeaponInfo(w);
 		if (wi->ammoPool >= 0 && m_ammoEst[wi->ammoPool] <= 0) continue;
+		if (w != WID_CROWBAR)
+			hasUsableGun = true;
 		if (wi->scoreBase > ownedBest) ownedBest = wi->scoreBase;
 	}
 	{
@@ -319,12 +324,15 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 			const PickupSense &p = sense.pickups[i];
 			if ((p.kind != IP_WEAPON && p.kind != IP_GRENADE) || p.taken) continue;
 			const WeaponInfo *wi = GetWeaponInfo(p.wid);
-			if (!wi || wi->scoreBase <= ownedBest + 8.0f) continue;
+			// No usable gun (unarmed, or every gun dry): any weapon
+			// pickup beats exploring - go and find one, often.
+			float needScore = hasUsableGun ? ownedBest + 8.0f : -1000.0f;
+			if (!wi || wi->scoreBase <= needScore) continue;
 			float score = wi->scoreBase * 1.3f - p.dist * 0.035f;
 			if (p.wid == m_personality.favouriteWeapon) score += 45.0f;
 			if (score > bestScore) { bestScore = score; best = i; }
 		}
-		if (best >= 0 && bestScore > 8.0f) {
+		if (best >= 0 && (bestScore > 8.0f || !hasUsableGun)) {
 			m_goalPickupKind = sense.pickups[best].kind;
 			m_goalPickupWid = sense.pickups[best].wid;
 			SetPathGoal(sense, world, sense.pickups[best].pos, GOAL_PICKUP);
@@ -333,15 +341,30 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 		}
 	}
 
-	// -- ammo for the gun in hand ---------------------------------------
-	if (sense.currentWeapon != WID_NONE) {
-		int pool = GetWeaponInfo(sense.currentWeapon)->ammoPool;
-		if (pool >= 0 && m_ammoEst[pool] < 4.0f) {
+	// -- ammo for an empty/low gun ------------------------------------
+	// Gun in hand low: top it up.  No usable gun at all: chase ammo
+	// for any owned-but-dry gun (often quicker than finding a whole
+	// new weapon when the map has none spare).
+	{
+		bool wantPool[AP_COUNT];
+		memset(wantPool, 0, sizeof(wantPool));
+		bool anyWant = false;
+		if (!hasUsableGun) {
+			for (int w = WID_GLOCK; w < WID_COUNT; w++) {
+				if (!(sense.weaponsMask & (1 << w))) continue;
+				int pool = GetWeaponInfo(w)->ammoPool;
+				if (pool >= 0 && m_ammoEst[pool] < 4.0f) { wantPool[pool] = true; anyWant = true; }
+			}
+		} else if (sense.currentWeapon != WID_NONE) {
+			int pool = GetWeaponInfo(sense.currentWeapon)->ammoPool;
+			if (pool >= 0 && m_ammoEst[pool] < 4.0f) { wantPool[pool] = true; anyWant = true; }
+		}
+		if (anyWant) {
 			int best = -1;
 			float bestScore = -1e9f;
 			for (int i = 0; i < sense.pickupCount; i++) {
 				const PickupSense &p = sense.pickups[i];
-				if (p.kind != IP_AMMO || p.taken || p.ammoPool != pool) continue;
+				if (p.kind != IP_AMMO || p.taken || p.ammoPool < 0 || !wantPool[p.ammoPool]) continue;
 				float score = p.value - p.dist * 0.04f;
 				if (score > bestScore) { bestScore = score; best = i; }
 			}
@@ -440,6 +463,33 @@ int Bot::BestWeaponForRange(float dist, const BotSense &sense) const
 
 void Bot::ChooseWeapon(const BotSense &sense, float engagementDist, bool hasTarget)
 {
+	// Dry gun in hand: react NOW, don't wait out the regular 0.35s
+	// weapon think.  Switch to the best owned weapon that still has
+	// believed ammo; BestWeaponForRange returns the crowbar when
+	// every gun is dry, so the bot never sits clicking an empty gun.
+	if (!m_throwing && sense.currentWeapon != WID_NONE &&
+		sense.currentWeapon != WID_CROWBAR) {
+		int pool = GetWeaponInfo(sense.currentWeapon)->ammoPool;
+		if (pool >= 0 && m_ammoEst[pool] <= 0.05f) {
+			int want = BestWeaponForRange(hasTarget ? engagementDist : -1.0f, sense);
+			if (want != sense.currentWeapon &&
+				(m_desiredWeapon != want || m_pendingWeaponSwitch != want)) {
+				m_desiredWeapon = want;
+				m_pendingWeaponSwitch = want;
+				m_weaponReadyAt = m_now + m_params.weaponSwitchDelay * 0.7f;
+				m_charging = false;
+				m_bursting = false;
+			}
+		}
+	}
+	// Desired gun went dry while switching: forget it, re-pick below.
+	if (m_desiredWeapon >= 0 && m_desiredWeapon != sense.currentWeapon) {
+		int dpool = GetWeaponInfo(m_desiredWeapon)->ammoPool;
+		if (dpool >= 0 && m_ammoEst[dpool] <= 0.05f) {
+			m_desiredWeapon = -1;
+			m_pendingWeaponSwitch = -1;
+		}
+	}
 	if (m_now < m_nextWeaponThink) return;
 	m_nextWeaponThink = m_now + 0.35f;
 	if (m_throwing) return;
@@ -868,7 +918,8 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		if (!e.visible) continue;
 		Vec3 to = Normalize(e.eyePos - sense.eyePos);
 		float angle = (float)acos((double)Clamp(Dot(fwd, to), -1.0f, 1.0f)) * kRadToDeg;
-		bool inFov = angle <= halfFov || e.dist < 280.0f || e.index == m_targetIndex;
+		bool inFov = angle <= halfFov || e.dist < 280.0f ||
+			e.index == m_targetIndex;
 		if (!inFov) continue;
 		float score = e.dist;
 		if (e.firing) score -= 180.0f;
@@ -1012,6 +1063,42 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		}
 	}
 
+	// -- doors ------------------------------------------------------------
+	// A closed door/gate ahead: stop on OUR side at close range,
+	// face it, and pulse +use until it opens.  (The old stuck
+	// recovery backed away while mashing use, which flips
+	// rotating doors to swing the wrong way.)
+	if (!liveTarget && wantMove && sense.doorAhead &&
+	    Distance(sense.pos, sense.doorPos) < 200.0f) {
+		if (m_doorWaitUntil <= 0.0f) {
+			m_doorWaitUntil = now + 3.0f;
+			m_doorNextPulseAt = 0.0f;
+		}
+		if (now < m_doorWaitUntil) {
+			wantMove = false;
+			out.forwardMove = 0.0f;
+			out.sideMove = 0.0f;
+			float doorPitch, doorYaw;
+			AnglesToPoint(sense.eyePos, sense.doorPos + Vec3(0, 0, 10.0f),
+			              doorPitch, doorYaw);
+			FaceToward(doorPitch, doorYaw, dt, true);
+			if (now >= m_doorNextPulseAt) {
+				out.buttons |= 0x0020; // IN_USE pulse
+				m_doorNextPulseAt = now + 0.45f;
+			}
+		} else {
+			// Door never opened: treat the doorway as blocked,
+			// drop the path and replan around it.
+			m_doorWaitUntil = 0.0f;
+			Vec3 ahead = sense.pos + AngleVectors(m_viewPitch, m_viewYaw) * 70.0f;
+			world.BlockEdgeNear(sense.pos, ahead, m_now + 8.0f);
+			m_path.Clear();
+			m_nextDecision = m_now + 0.15f;
+		}
+	} else if (!sense.doorAhead) {
+		m_doorWaitUntil = 0.0f;
+	}
+
 	// -- stuck recovery overrides -----------------------------------------
 	int unstuck = UpdateStuck(sense, world, wantMove && !liveTarget);
 	if (unstuck == 1) { // jump + strafe left
@@ -1022,11 +1109,10 @@ void Bot::Think(const BotSense &sense, IBotWorld &world, BotCmd &out)
 		out.forwardMove = 0.75f;
 		out.sideMove = 0.85f;
 		out.buttons |= 0x0002;
-	} else if (unstuck == 3) { // back off, try +use on whatever blocks us, replan
+	} else if (unstuck == 3) { // back off and replan (doors: see above)
 		out.forwardMove = -0.8f;
 		out.sideMove = 0.3f;
 		out.buttons |= 0x0002; // IN_JUMP
-		out.buttons |= 0x0020; // IN_USE: buttons, doors, ladders sometimes need it
 	}
 
 	// Semi-auto fire pulse width: keep IN_ATTACK held briefly, then let

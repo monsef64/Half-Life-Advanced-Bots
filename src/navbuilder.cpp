@@ -261,6 +261,12 @@ bool BuildNavGraph(INavTracer &tracer, const WorldEntInfo *ents, int entCount,
 				} else if (hd <= params.maxJumpGap && tracer.SegmentJumpable(lo->pos, hi->pos)) {
 					// Same-level gap (pit / broken bridge) or awkward step.
 					sink.Add(i, j, baseCost * 1.6f + 30.0f, EF_JUMP | waterFlags);
+				} else {
+					// Blocked only by a door/gate: still an edge,
+					// flagged EF_DOOR; the brain pulses +use open.
+					Vec3 doorPos;
+					if (tracer.SegmentDoorway(a.pos, b.pos, doorPos))
+						sink.Add(i, j, baseCost * 1.35f + 20.0f, EF_DOOR | waterFlags);
 				}
 			} else if (rise <= params.maxJumpUp) {
 				// Ledge up: a jump, falling back down is also an option.

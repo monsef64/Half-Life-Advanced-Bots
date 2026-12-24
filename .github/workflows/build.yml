@@ -1,7 +1,7 @@
 name: build
 
-# Builds both HLAB variants (Metamod plugin + standalone shim) as
-# 32-bit x86-linux binaries with Zig, runs the native test suite,
+# Builds the HLAB Metamod plugin as a 32-bit x86-linux binary
+# with Zig, runs the native test suite,
 # packages release zips, and - on v* tags - publishes a GitHub
 # Release with those zips attached.
 #
@@ -34,12 +34,12 @@ jobs:
       - name: Run native tests
         run: make test
 
-      - name: Build Metamod plugin + standalone shim
+      - name: Build Metamod plugin
         run: make CXX="zig c++ -target x86-linux-gnu" M32=
 
       - name: Sanity-check binaries (ELF32 i386 + expected exports)
         run: |
-          for so in packaging/addons/hlab/hlab_i386.so packaging/standalone/hlab/dlls/hl_i386.so; do
+          for so in packaging/addons/hlab/hlab_i386.so; do
             echo "== $so"
             readelf -h "$so" | grep -E 'Class|Machine'
             readelf -h "$so" | grep -q 'ELF32'
@@ -47,7 +47,6 @@ jobs:
             readelf --dyn-syms --wide "$so" | grep -q ' GiveFnptrsToDll'
           done
           readelf --dyn-syms --wide packaging/addons/hlab/hlab_i386.so | grep -q ' Meta_Init'
-          readelf --dyn-syms --wide packaging/standalone/hlab/dlls/hl_i386.so | grep -q ' GetEntityAPI2'
           echo "binary checks OK"
 
       - name: Determine version
@@ -64,7 +63,7 @@ jobs:
       - name: Package release zips
         run: |
           V="${{ steps.ver.outputs.version }}"
-          mkdir -p dist staging/metamod/addons/hlab staging/standalone
+          mkdir -p dist staging/metamod/addons/hlab
           # Metamod plugin: extract into <game>/ (e.g. valve/) -> addons/hlab/...
           cp packaging/addons/hlab/hlab_i386.so \
              packaging/addons/hlab/hlab.cfg \
@@ -72,9 +71,6 @@ jobs:
              packaging/addons/hlab/chat.txt \
              staging/metamod/addons/hlab/
           (cd staging/metamod && zip -r "../../dist/hlab-metamod-$V.zip" addons)
-          # Standalone mod: extract into the HLDS root -> hlab/...
-          cp -r packaging/standalone/hlab staging/standalone/hlab
-          (cd staging/standalone && zip -r "../../dist/hlab-standalone-$V.zip" hlab)
           ls -la dist
 
       - name: Upload artifacts
@@ -89,3 +85,4 @@ jobs:
         with:
           files: dist/*.zip
           generate_release_notes: true
+

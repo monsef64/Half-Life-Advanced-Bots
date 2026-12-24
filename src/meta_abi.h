@@ -123,6 +123,7 @@ extern mutil_funcs_t *gpMetaUtilFuncs;
 #define MDLL_GameInit MDLL_FUNC->pfnGameInit
 #define MDLL_ClientDisconnect MDLL_FUNC->pfnClientDisconnect
 #define MDLL_ClientKill MDLL_FUNC->pfnClientKill
+#define MDLL_ClientConnect MDLL_FUNC->pfnClientConnect
 #define MDLL_ClientPutInServer MDLL_FUNC->pfnClientPutInServer
 #define MDLL_ClientCommand MDLL_FUNC->pfnClientCommand
 #define MDLL_ClientUserInfoChanged MDLL_FUNC->pfnClientUserInfoChanged

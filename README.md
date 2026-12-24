@@ -7,7 +7,7 @@ traces, so routes are as accurate as the brushwork allows. Bot
 intelligence (reaction time, aim, movement skill, tactics) is fully
 controlled from server settings and can be changed live.
 
-Target: **HLDS Linux, Protocol 48, exe 1.1.2.2, build 10211 (Oct 8 2024)**
+Target: **HLDS Linux, Protocol 48 — pre-Anniversary builds (4554+) are the primary target; verified in CI on 8684 and 10211**
 — the current Steam Linux dedicated server. HLAB is a **Metamod plugin**
 (`hlab_i386.so`, 32-bit), the same way PodBot/YaPB plug into GoldSrc
 servers, so it runs alongside your existing Metamod/AMXX setup and does
@@ -24,7 +24,6 @@ $ meta list
 - [Features](#features)
 - [Requirements](#requirements)
 - [Quick install (prebuilt)](#quick-install-prebuilt)
-- [Standalone mod (no Metamod)](#standalone-mod-no-metamod)
 - [Configuration](#configuration)
 - [Server console commands](#server-console-commands)
 - [How the pathfinding works](#how-the-pathfinding-works)
@@ -79,8 +78,8 @@ $ meta list
 
 | Component | Detail |
 |---|---|
-| Half-Life Dedicated Server | Linux build **10211** (Protocol 48), e.g. via SteamCMD app 90 |
-| Metamod | [metamod-hl1](https://github.com/alliedmodders/metamod-hl1) (or metamod-p) for the plugin build — **or none at all**: the standalone mod variant below needs only a stock HLDS tree |
+| Half-Life Dedicated Server | Linux, Protocol 48 — **pre-Anniversary builds (4554+)**, via SteamCMD app 90 or the hlds-run archive |
+| Metamod | [metamod-hl1](https://github.com/alliedmodders/metamod-hl1) (or metamod-p) |
 | Game | `valve` (Half-Life Deathmatch) is the primary target; the plugin loads on other GoldSrc mods but bot weapon knowledge is HLDM's arsenal |
 
 ## Quick install (prebuilt)
@@ -119,39 +118,6 @@ graph is loaded from `addons/hlab/nav/<map>.nav` instantly. If you
 edit/replace a `.bsp`, its signature changes and the cache rebuilds
 automatically.
 
-## Standalone mod (no Metamod)
-
-If you don't run Metamod, HLAB also ships as a self-contained GoldSrc
-mod: an `hlab/` game folder, 1:1 like `valve/`, whose game DLL is a
-small shim that loads Valve's original `hl_i386.so`, forwards its
-whole `DLL_FUNCTIONS` table, and splices in the same bot hooks the
-Metamod plugin uses. No Metamod, no `plugins.ini` - just the folder.
-
-```bash
-# after `make` (or use the prebuilt DLL in packaging/standalone/):
-./packaging/install_standalone.sh /path/to/hlds
-
-# then run from the HLDS root:
-./hlds_run -game hlab +map crossfire
-```
-
-`liblist.gam` declares `gamedll_linux "dlls/hl_i386.so"` and
-`fallback_dir "valve"`, so maps and assets still resolve from
-`valve/`. Config assets (`hlab.cfg`, `names.txt`, `chat.txt`) live in
-the mod folder root and are auto-exec'd exactly as with the plugin;
-navgraphs cache to `hlab/nav/`. All `hlab_*` cvars and console
-commands are identical.
-
-**Drop-in variant:** `install_standalone.sh <HLDS> --dropin` puts
-the shim at `valve/dlls/hl_i386.so` instead (the original is renamed
-to `hl_i386.orig.so`) with the config assets in `valve/` - run with
-`-game valve` as usual, no mod folder needed. The shim locates the
-original via `$HLAB_ORIGDLL`, then `<gamedir>/dlls/hl_i386.orig.so`,
-then `valve/dlls/hl_i386.so`.
-
-Both modes preserve your edited config files on re-install unless
-`--force` is given.
-
 ## Configuration
 
 All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
@@ -169,6 +135,7 @@ All settings are cvars — set them in `addons/hlab/hlab.cfg`, in
 | `hlab_join_delay` | `2.5` | Seconds between bot joins (natural staggered entry). |
 | `hlab_reserve` | `2` | Slots always kept free for human players. |
 | `hlab_chat` | `1` | Bot chat lines on/off. |
+| `hlab_crowbar_throw` | `1` | Crowbar tosses: idle bots toss randomly; humans toss by right-clicking with the crowbar out. Thrown crowbars fly straight along the aim and damage on contact; a lethal hit is credited to the thrower. |
 | `hlab_nav_autobuild` | `1` | Auto-build the navgraph on first map load. `0` = use `hlab_nav_rebuild`. |
 | `hlab_autocfg` | `1` | Execute `addons/hlab/hlab.cfg` once at startup. |
 | `hlab_debug` | `0` | Verbose logging (joins, nav builds, skill changes). |
@@ -197,9 +164,12 @@ hlab_join_delay 1.5
 | `hlab_nav_info` | Navgraph statistics for the current map. |
 | `hlab_nav_rebuild` | Rebuild the navgraph for the current map from scratch. |
 | `hlab_reload` | Re-exec `hlab.cfg`, reload names/chat banks. |
+| `get_pos <playername\|slot>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
 
 In-game, players can type `hlab_status` / `hlab_help` in their console
-for a short bot summary. Bot administration is server-console/RCON only.
+for a short bot summary, and `get_pos <playername|slot>` (or just
+`get_pos` for their own position) to look up any player's position.
+Bot administration is server-console/RCON only.
 
 ## How the pathfinding works
 
@@ -254,7 +224,7 @@ are weapon-specific (see *Features*).
 
 ## Build from source
 
-You need a **32-bit** C++ toolchain (HLDS 10211 Linux is i386):
+You need a **32-bit** C++ toolchain (HLDS Linux is i386):
 
 ```bash
 # Debian/Ubuntu
@@ -353,9 +323,9 @@ machine. `hlab_debug 1` gives verbose server logging while developing.
 ## Releasing
 
 Tag a version and GitHub Actions (`.github/workflows/build.yml`)
-builds both variants with Zig, runs the test suite, sanity-checks
-the binaries (ELF32 i386 + exports), and attaches
-`hlab-metamod-<tag>.zip` / `hlab-standalone-<tag>.zip` to a GitHub
+builds the plugin with Zig, runs the test suite, sanity-checks
+the binary (ELF32 i386 + exports), and attaches
+`hlab-metamod-<tag>.zip` to a GitHub
 Release:
 
 ```bash

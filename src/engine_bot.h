@@ -11,11 +11,22 @@ namespace hlab {
 extern enginefuncs_t g_engfuncs;
 extern globalvars_t *gpGlobals;
 
-// Original game-DLL ClientUserInfoChanged, provided by whichever glue
-// is linked in (Metamod: game's own table entry; standalone shim: the
-// forwarded original valve DLL entry).  May be NULL (model change is
+// Original game-DLL ClientUserInfoChanged, wired from the game's own
+// table entry by the Metamod glue.  May be NULL (model change is
 // then skipped).
 extern void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer);
+
+// Original game-DLL ClientConnect / ClientPutInServer, same deal.
+// Spawn sequence for a fake client (PODBot-style): after
+// CreateFakeClient, the plugin must call these itself - the engine
+// does not run them for fake clients.  May be NULL.
+extern qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
+	const char *address, char rejectReason[128]);
+extern void (*pfnOrigClientPutInServer)(edict_t *ent);
+
+// Original game-DLL ClientKill, used to run the game's own death
+// path for lethal crowbar hits.
+extern void (*pfnOrigClientKill)(edict_t *ent);
 
 // Entry points called from the metamod glue files.
 void OnPluginAttach();

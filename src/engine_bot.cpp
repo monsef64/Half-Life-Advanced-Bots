@@ -18,6 +18,10 @@
 
 namespace hlab {
 
+// Build stamp printed at load so console logs prove which .so is
+// actually running (metamod does not reload plugins on map change).
+#define HLAB_BUILD_STAMP "2026-12-24j"
+
 namespace {
 
 // ------------------------------------------------------------- utilities
@@ -65,10 +69,11 @@ struct Config {
 	int debug;
 	bool navAutobuild;
 	bool autocfg;
+	bool crowbarThrow;
 	Config()
 		: enable(true), difficulty(2), skill(0), quota(-1), minBots(0), maxBots(10),
 		  autofill(true), joinDelay(2.5f), reserve(2), chat(true), debug(0),
-		  navAutobuild(true), autocfg(true) {}
+		  navAutobuild(true), autocfg(true), crowbarThrow(true) {}
 };
 
 struct CvarDef {
@@ -80,11 +85,11 @@ const CvarDef kCvarDefs[] = {
 	{ "hlab_botquota", "-1" },    { "hlab_minbots", "0" },    { "hlab_maxbots", "10" },
 	{ "hlab_autofill", "1" },     { "hlab_join_delay", "2.5" }, { "hlab_reserve", "2" },
 	{ "hlab_chat", "1" },         { "hlab_debug", "0" },      { "hlab_nav_autobuild", "1" },
-	{ "hlab_autocfg", "1" },
+	{ "hlab_autocfg", "1" },    { "hlab_crowbar_throw", "1" },
 };
 const int kCvarCount = (int)(sizeof(kCvarDefs) / sizeof(kCvarDefs[0])) - 1 + 1;
-cvar_t g_cvarStorage[16];
-char g_cvarStrings[16][24];
+cvar_t g_cvarStorage[20];
+char g_cvarStrings[20][24];
 
 struct NameEntry { char name[32]; };
 enum ChatCategory { CH_SPAWN = 0, CH_KILL, CH_DEATH, CH_FIRST, CH_GREET, CH_COUNT };
@@ -131,11 +136,18 @@ struct BotRecord {
 	int lastDamager;
 	float lastKillSeen;
 	float lastChatAt;
+	float lastWeaponCmdAt; // stuffcmd throttle (see ApplyCmd)
+	int lastWeaponCmdWid;
+	float nextCrowbarThrowAt;
+	float crowbarThrowUntil; // IN_ATTACK2 hold deadline while tossing
+	Vec<char> pickupWasTaken; // per-pickup taken state (ammo credit)
 	BotRecord()
 		: ent(NULL), index(-1), brain(NULL), skillOverride(-1), appliedSkill(-999.0f),
 		  lastHealth(100), wasAlive(false), putInServer(false), joinedAt(0),
 		  lastThinkAt(0), nextPickupCheck(0), lastDamageAt(-1000), lastDamager(-1),
-		  lastKillSeen(-1000), lastChatAt(-100)
+		  lastKillSeen(-1000), lastChatAt(-100),
+		  lastWeaponCmdAt(-1000.0f), lastWeaponCmdWid(-1),
+		  nextCrowbarThrowAt(-1000.0f), crowbarThrowUntil(0.0f)
 	{
 		name[0] = 0;
 		memset(gainedAmmo, 0, sizeof(gainedAmmo));
@@ -158,6 +170,14 @@ struct EngineBotWorld : IBotWorld {
 	Vec3 NodePos(int node) const;
 	void BlockEdgeNear(const Vec3 &a, const Vec3 &b, float until);
 	bool LosClear(const Vec3 &a, const Vec3 &b) const;
+};
+
+struct ThrownProp {
+	edict_t *ent;
+	edict_t *owner;   // who threw it (kill credit)
+	bool damaging;    // straight flight + contact damage
+	float expiresAt;
+	ThrownProp() : ent(NULL), owner(NULL), damaging(false), expiresAt(0) {}
 };
 
 struct EngineState {
@@ -183,18 +203,25 @@ struct EngineState {
 	Vec<ChatEntry> chatLines;
 	Vec<PickupEnt> pickups;
 	Vec<NoiseEvent> noises;
+	Vec<ThrownProp> thrownProps; // thrown crowbars (damaging or cosmetic)
 	bool prevFiring[64];
+	bool prevAttack2[64]; // human crowbar-toss edge detection
+	float nextPlayerThrowAt[64];
+	float mapActivatedAt;
+	int rememberedBotCount; // bots present at last deactivation (restart restore)
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
-		  firstBloodDone(false)
+		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
 		addonDir[sizeof(addonDir) - 1] = 0;
 		mapName[0] = 0;
 		memset(prevFiring, 0, sizeof(prevFiring));
+		memset(prevAttack2, 0, sizeof(prevAttack2));
+		memset(nextPlayerThrowAt, 0, sizeof(nextPlayerThrowAt));
 	}
 };
 
@@ -230,6 +257,7 @@ void ReadCvars()
 	c.debug = (int)CvarFloat("hlab_debug", 0.0f);
 	c.navAutobuild = CvarFloat("hlab_nav_autobuild", 1.0f) != 0.0f;
 	c.autocfg = CvarFloat("hlab_autocfg", 1.0f) != 0.0f;
+	c.crowbarThrow = CvarFloat("hlab_crowbar_throw", 1.0f) != 0.0f;
 }
 
 float EffectiveSkill()
@@ -252,7 +280,14 @@ void ResolveGameDir()
 {
 	if (g_state.gameDir[0]) return;
 	if (g_engfuncs.pfnGetGameDir) {
-		g_engfuncs.pfnGetGameDir(g_state.gameDir);
+		// The vendored SDK header carries the old 1-arg form, but
+		// Anniversary-era engines take (char*, int maxlength).
+		// Passing both args is safe on x86 cdecl either way: a
+		// 1-arg callee ignores the extra stack slot and the caller
+		// still cleans up.  (Calling a 2-arg callee with one arg
+		// would hand it garbage as the buffer length.)
+		typedef void (*PFN_GetGameDir2)(char *, int);
+		((PFN_GetGameDir2)g_engfuncs.pfnGetGameDir)(g_state.gameDir, (int)sizeof(g_state.gameDir));
 	}
 	if (!g_state.gameDir[0])
 		strncpy(g_state.gameDir, "valve", sizeof(g_state.gameDir) - 1);
@@ -261,13 +296,6 @@ void ResolveGameDir()
 void ResolveAddonDir()
 {
 	char path[512];
-	// Standalone mod layout: assets live in the game dir root itself
-	// (hlab/names.txt when running -game hlab).
-	Format(path, (int)sizeof(path), "%s/names.txt", g_state.gameDir);
-	if (FileExistsPath(path)) {
-		StrCopy(g_state.addonDir, (int)sizeof(g_state.addonDir), g_state.gameDir);
-		return;
-	}
 	Format(path, (int)sizeof(path), "addons/hlab/names.txt");
 	if (FileExistsPath(path)) {
 		strncpy(g_state.addonDir, "addons/hlab", sizeof(g_state.addonDir) - 1);
@@ -553,6 +581,40 @@ struct EngineTracer : INavTracer {
 		return tr.flFraction >= 0.999f;
 	}
 
+	// Same-level segment blocked only by a door/gate panel.
+	// Floors at the quarter points must line up with the segment
+	// height (the midpoint sits inside the shut door brush, so
+	// it is not probed).
+	bool SegmentDoorway(const Vec3 &a, const Vec3 &b, Vec3 &outDoorPos) const
+	{
+		if (!g_engfuncs.pfnTraceHull) return false;
+		float s[3] = { a.x, a.y, a.z + 10.0f };
+		float e[3] = { b.x, b.y, b.z + 10.0f };
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceHull(s, e, TRUE, 1, NULL, &tr);
+		if (tr.flFraction >= 0.999f) return false; // clear: walkable's job
+		edict_t *hit = tr.pHit;
+		if (!hit || hit->free) return false;
+		const char *cn = Sz(hit->v.classname);
+		if (!StrContainsCI(cn, "door") && !StrContainsCI(cn, "gate"))
+			return false;
+		const float qs[2] = { 0.25f, 0.75f };
+		for (int i = 0; i < 2; i++) {
+			float t = qs[i];
+			float x = a.x + (b.x - a.x) * t;
+			float y = a.y + (b.y - a.y) * t;
+			float ze = a.z + (b.z - a.z) * t;
+			float fz = 0, nz = 0;
+			int contents = 0;
+			if (!ProbeFloor(x, y, ze + 60.0f, ze - 90.0f, fz, nz, contents))
+				return false;
+			if (fabsf(fz - ze) > 40.0f) return false;
+		}
+		outDoorPos = ToVec(tr.vecEndPos);
+		return true;
+	}
+
 	bool PointInWater(const Vec3 &pos) const
 	{
 		return PointContentsAt(pos.x, pos.y, pos.z) == CONTENTS_WATER;
@@ -651,12 +713,32 @@ void CopyNameFromClient(BotRecord &rec)
 		StrCopy(rec.name, (int)sizeof(rec.name), buf);
 }
 
+int CurrentMaxClients()
+{
+	if (gpGlobals && gpGlobals->maxClients > 0) return gpGlobals->maxClients;
+	return g_state.maxClients > 0 ? g_state.maxClients : 32;
+}
+
+// A slot counts as occupied from the moment a client (human or fake)
+// starts connecting, not only once its classname becomes "player".
+// Counting only spawned players undercounts connecting clients and
+// lets the manager overfill the server (bots "joining" when full).
+bool SlotOccupied(edict_t *ent, int index)
+{
+	if (!ent || ent->free) return false;
+	if (index < 1 || index > CurrentMaxClients()) return false;
+	const char *cn = Sz(ent->v.classname);
+	if (StrEqual(cn, "player")) return true;
+	const char *nn = Sz(ent->v.netname);
+	return nn && nn[0];
+}
+
 int CountClients(bool bots)
 {
 	int n = 0;
-	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+	for (int i = 1; i <= CurrentMaxClients() && i < 64; i++) {
 		edict_t *e = ClientEnt(i);
-		if (!GlobalIsClient(e, i)) continue;
+		if (!SlotOccupied(e, i)) continue;
 		bool isBot = g_bots[i] != NULL;
 		if (isBot == bots) n++;
 	}
@@ -674,6 +756,76 @@ BotRecord *FindRecordByArg(const char *arg)
 	return NULL;
 }
 
+// Resolve any player (human or bot) by slot number, exact name, or a
+// unique case-insensitive substring of the name (for get_pos).
+// *outIndex receives the slot, 0 = not found, negative = -count when
+// the substring matches several players (ambiguous).
+edict_t *FindPlayerByArg(const char *arg, int *outIndex)
+{
+	if (outIndex) *outIndex = 0;
+	if (!arg || !*arg) return NULL;
+	int numeric = atoi(arg);
+	if (numeric >= 1 && numeric < 64) {
+		edict_t *e = ClientEnt(numeric);
+		if (!SlotOccupied(e, numeric)) return NULL; // empty slot
+		if (outIndex) *outIndex = numeric;
+		return e;
+	}
+	edict_t *partial = NULL;
+	int partialIndex = 0, partialCount = 0;
+	for (int i = 1; i <= CurrentMaxClients() && i < 64; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!SlotOccupied(e, i)) continue;
+		char name[64];
+		ClientName(e, name, (int)sizeof(name));
+		if (!name[0]) StrCopy(name, (int)sizeof(name), Sz(e->v.netname));
+		if (!name[0] && g_bots[i])
+			StrCopy(name, (int)sizeof(name), g_bots[i]->name);
+		if (!name[0]) continue;
+		if (StrEqualCI(name, arg)) {
+			if (outIndex) *outIndex = i;
+			return e;
+		}
+		if (StrContainsCI(name, arg)) {
+			partial = e;
+			partialIndex = i;
+			partialCount++;
+		}
+	}
+	if (partialCount == 1) {
+		if (outIndex) *outIndex = partialIndex;
+		return partial;
+	}
+	if (partialCount > 1 && outIndex) *outIndex = -partialCount;
+	return NULL;
+}
+
+const char *PlayerStateName(edict_t *ent, int index)
+{
+	if (!GlobalIsClient(ent, index)) return "connecting";
+	if ((ent->v.flags & FL_SPECTATOR) != 0) return "spectator";
+	return ClientAlive(&ent->v) ? "alive" : "dead";
+}
+
+// One-line position report for get_pos: name, slot, kind, state,
+// origin, view angles, health/armor.
+void FormatPlayerPos(edict_t *ent, int index, char *buf, int bufSize)
+{
+	char name[64];
+	ClientName(ent, name, (int)sizeof(name));
+	if (!name[0]) StrCopy(name, (int)sizeof(name), Sz(ent->v.netname));
+	if (!name[0] && index >= 1 && index < 64 && g_bots[index])
+		StrCopy(name, (int)sizeof(name), g_bots[index]->name);
+	if (!name[0]) StrCopy(name, (int)sizeof(name), "(unknown)");
+	Format(buf, bufSize,
+		"\"%s\" slot %d [%s, %s] origin (%.1f, %.1f, %.1f) angles (%.1f, %.1f, %.1f) health %.0f armor %.0f",
+		name, index, (index >= 1 && index < 64 && g_bots[index]) ? "bot" : "player",
+		PlayerStateName(ent, index),
+		ent->v.origin[0], ent->v.origin[1], ent->v.origin[2],
+		ent->v.v_angle[0], ent->v.v_angle[1], ent->v.v_angle[2],
+		ent->v.health, ent->v.armorvalue);
+}
+
 // --------------------------------------------------------------- chat
 void MaybeSay(BotRecord &rec, int category, float chance)
 {
@@ -688,7 +840,7 @@ void MaybeSay(BotRecord &rec, int category, float chance)
 	StrCopy(clean, (int)sizeof(clean), line);
 	for (int i = 0; clean[i]; i++)
 		if (clean[i] == '"' || clean[i] == '\n') clean[i] = '\'';
-	g_engfuncs.pfnClientCommand(rec.ent, "say \"%s\"", clean);
+	g_engfuncs.pfnClientCommand(rec.ent, "say \"%s\"\n", clean);
 	g_state.lastChatAt = now;
 	rec.lastChatAt = now;
 }
@@ -708,8 +860,14 @@ void CleanupRecord(int index)
 void KickRecord(BotRecord *rec)
 {
 	if (!rec) return;
+	// Strip quotes so the quoted kick command cannot break
+	// (names come from names.txt / engine-assigned text).
+	char safe[64];
+	StrCopy(safe, (int)sizeof(safe), rec->name);
+	for (int i = 0; safe[i]; i++)
+		if (safe[i] == '"') safe[i] = '\'';
 	char buf[160];
-	Format(buf, (int)sizeof(buf), "kick \"%s\"\n", rec->name);
+	Format(buf, (int)sizeof(buf), "kick \"%s\"\n", safe);
 	g_engfuncs.pfnServerCommand(buf);
 }
 
@@ -726,7 +884,7 @@ bool PickUnusedName(char *out, int size)
 		bool used = false;
 		for (int i = 1; i <= g_state.maxClients && i < 64 && !used; i++) {
 			edict_t *e = ClientEnt(i);
-			if (!GlobalIsClient(e, i)) continue;
+			if (!SlotOccupied(e, i)) continue;
 			char existing[64];
 			ClientName(e, existing, (int)sizeof(existing));
 			if (StrEqualCI(existing, cand)) used = true;
@@ -740,22 +898,35 @@ bool PickUnusedName(char *out, int size)
 	return true;
 }
 
+// Stock HL player spawn resets pev->flags to FL_CLIENT, erasing the
+// FL_FAKECLIENT bit the engine set for CreateFakeClient's slot.
+// Restore it (after PutInServer, and every frame thereafter) so the
+// engine never tries to send network messages to a fake client.
+void MarkBotFlags(edict_t *ent)
+{
+	if (ent && !ent->free)
+		ent->v.flags |= FL_CLIENT | FL_FAKECLIENT;
+}
+
+bool ApplyBotModel(BotRecord &rec);
+
 bool AddBot(float skillOverride)
 {
 	if (!g_engfuncs.pfnCreateFakeClient) {
 		Log("CreateFakeClient is not available in this engine build.");
 		return false;
 	}
+	int cap = CurrentMaxClients();
 	int present = CountClients(false) + CountClients(true);
-	if (present >= g_state.maxClients) {
-		LogDebug("AddBot: server is full (%d/%d).", present, g_state.maxClients);
+	if (present >= cap) {
+		LogDebug("AddBot: server is full (%d/%d).", present, cap);
 		return false;
 	}
 	char name[32];
 	PickUnusedName(name, (int)sizeof(name));
 	edict_t *ent = g_engfuncs.pfnCreateFakeClient(name);
 	if (!ent) {
-		Log("CreateFakeClient(\"%s\") failed (no free slot?).", name);
+		LogDebug("CreateFakeClient(\"%s\") failed (no free slot?).", name);
 		return false;
 	}
 	int index = EntIndex(ent);
@@ -772,12 +943,23 @@ bool AddBot(float skillOverride)
 	rec->brain->Init(index, name, skill, g_state.rng);
 	rec->appliedSkill = skill;
 	g_bots[index] = rec;
-	LogDebug("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
+	MarkBotFlags(ent);
+	// Complete the fake-client handshake right away (name/model +
+	// game ClientConnect/ClientPutInServer - see ApplyBotModel).
+	// Without it no player entity is ever created for the slot:
+	// the bot sits in "connecting" limbo, never spawns, and never
+	// appears on the map.
+	if (!ApplyBotModel(*rec)) {
+		KickRecord(rec);
+		CleanupRecord(index);
+		return false;
+	}
+	Log("bot \"%s\" (slot %d) joining, skill %.0f%s", name, index, skill,
 		skillOverride >= 0.0f ? " [override]" : "");
 	return true;
 }
 
-void ApplyBotModel(BotRecord &rec)
+bool ApplyBotModel(BotRecord &rec)
 {
 	static const char *const kModels[] = { "gordon", "barney", "scientist", "hgrunt", "zombie" };
 	char valid[5][24];
@@ -792,12 +974,48 @@ void ApplyBotModel(BotRecord &rec)
 			validCount++;
 		}
 	}
-	if (validCount == 0) return;
-	const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
 	char *info = g_engfuncs.pfnGetInfoKeyBuffer(rec.ent);
-	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
+	if (!info) return false;
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "name", rec.name);
+	if (validCount > 0) {
+		const char *model = valid[g_state.rng.RangeInt(0, validCount - 1)];
+		g_engfuncs.pfnSetClientKeyValue(rec.index, info, "model", (char *)model);
+	}
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "topcolor", (char *)"100");
+	g_engfuncs.pfnSetClientKeyValue(rec.index, info, "bottomcolor", (char *)"50");
 	if (pfnOrigClientUserInfoChanged)
 		pfnOrigClientUserInfoChanged(rec.ent, info);
+	MarkBotFlags(rec.ent);
+	if (rec.putInServer) return true;
+
+	// Finish connecting the fake client the way PODBot does: call
+	// the game DLL's ClientConnect and ClientPutInServer ourselves.
+	// CreateFakeClient only reserves the slot; the engine does not
+	// run the connect/put-in-server handshake for fake clients, and
+	// ClientUserInfoChanged alone never creates the player entity -
+	// the bot would never spawn or appear on the map.
+	if (pfnOrigClientConnect) {
+		const char *connectName = Sz(rec.ent->v.netname);
+		if (!connectName || !connectName[0]) connectName = rec.name;
+		char reject[128];
+		reject[0] = 0;
+		if (!pfnOrigClientConnect(rec.ent, connectName, "127.0.0.1", reject)) {
+			Log("bot \"%s\" refused by the game (slot %d): %s", rec.name,
+				rec.index, reject[0] ? reject : "no reason given");
+			return false;
+		}
+	}
+	if (pfnOrigClientPutInServer) {
+		pfnOrigClientPutInServer(rec.ent);
+		rec.putInServer = true;
+		rec.joinedAt = gpGlobals ? gpGlobals->time : 0;
+		// Player spawn inside PutInServer clears FL_FAKECLIENT;
+		// put it back before the engine's next frame.
+		MarkBotFlags(rec.ent);
+	} else {
+		LogDebug("no original ClientPutInServer available; bot \"%s\" may not spawn", rec.name);
+	}
+	return true;
 }
 
 // ------------------------------------------------------------ nav load
@@ -959,14 +1177,28 @@ void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
 {
 	if (senseLike.now < rec.nextPickupCheck) return;
 	rec.nextPickupCheck = senseLike.now + 0.2f;
+	Vec<char> &wasTaken = rec.pickupWasTaken;
+	if (wasTaken.Size() != g_state.pickups.Size()) {
+		wasTaken.Clear();
+		for (int i = 0; i < g_state.pickups.Size(); i++)
+			wasTaken.Push(PickupTaken(g_state.pickups[i]) ? 1 : 0);
+	}
 	for (int i = 0; i < g_state.pickups.Size(); i++) {
 		const PickupEnt &p = g_state.pickups[i];
-		if (p.ammoPool < 0 || PickupTaken(p)) continue;
-		if (Distance2D(senseLike.pos, p.pos) > 60.0f) continue;
-		if (fabsf(senseLike.pos.z - p.pos.z) > 80.0f) continue;
-		rec.gainedAmmo[p.ammoPool] += DefaultAmmoGrant(p.ammoPool);
+		bool taken = PickupTaken(p);
+		// Credit exactly once per pickup cycle, at the moment the
+		// pickup disappears under us.  (Crediting by proximity every
+		// 0.2s inflated ammo estimates forever for pickups the bot
+		// merely stood near, so dry guns looked loaded.)
+		if (taken && !wasTaken[i] && p.ammoPool >= 0 &&
+			Distance2D(senseLike.pos, p.pos) < 80.0f &&
+			fabsf(senseLike.pos.z - p.pos.z) < 96.0f) {
+			rec.gainedAmmo[p.ammoPool] += DefaultAmmoGrant(p.ammoPool);
+		}
+		wasTaken[i] = taken ? 1 : 0;
 	}
 }
+
 
 void BuildSense(BotRecord &rec, BotSense &sense)
 {
@@ -1057,6 +1289,30 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 	}
 	rec.lastHealth = sense.health;
 
+	// Door/gate probe: hull trace along the view; a door panel in
+	// the face means "closed door ahead" for the brain's door
+	// handling (stop on our side, face it, +use until it opens).
+	sense.doorAhead = false;
+	if (sense.alive && g_engfuncs.pfnTraceHull) {
+		Vec3 fwd = AngleVectors(sense.viewPitch, sense.viewYaw);
+		Vec3 from = sense.pos + Vec3(0, 0, 36);
+		Vec3 to = from + fwd * 84.0f;
+		float fa[3], fb[3];
+		ToArr(from, fa);
+		ToArr(to, fb);
+		TraceResult tr;
+		memset(&tr, 0, sizeof(tr));
+		g_engfuncs.pfnTraceHull(fa, fb, TRUE, 1, ent, &tr);
+		edict_t *hit = tr.pHit;
+		if (tr.flFraction < 1.0f && hit && !hit->free) {
+			const char *cn = Sz(hit->v.classname);
+			if (StrContainsCI(cn, "door") || StrContainsCI(cn, "gate")) {
+				sense.doorAhead = true;
+				sense.doorPos = ToVec(tr.vecEndPos);
+			}
+		}
+	}
+
 	// Noises (fresh firing reports near us).
 	sense.noiseCount = 0;
 	for (int i = 0; i < g_state.noises.Size() && sense.noiseCount < 8; i++) {
@@ -1123,10 +1379,24 @@ void BuildSense(BotRecord &rec, BotSense &sense)
 
 void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
 {
-	if (!rec.ent) return;
+	if (!rec.ent || rec.ent->free) return;
+	// Never drive a corpse: PM movement + angle writes fight the
+	// game's death animation and corpse physics (the bugged death
+	// animation).  The game owns the body until respawn.
+	if (rec.ent->v.health <= 0.0f || rec.ent->v.deadflag != DEAD_NO) return;
 	float now = gpGlobals->time;
 	if (cmd.weaponCmd[0]) {
-		g_engfuncs.pfnClientCommand(rec.ent, "%s", cmd.weaponCmd);
+		// pfnClientCommand is the engine stuffcmd path: the string
+		// MUST end in '\n' (or ';') or the engine rejects it with
+		// "Tried to stuff bad command ...".  The brain re-requests
+		// the switch every frame while it is pending, so throttle
+		// reissues to keep a failed switch from flooding console.
+		int wid = WidFromConsoleCmd(cmd.weaponCmd);
+		if (wid != rec.lastWeaponCmdWid || now - rec.lastWeaponCmdAt >= 0.25f) {
+			g_engfuncs.pfnClientCommand(rec.ent, "%s\n", cmd.weaponCmd);
+			rec.lastWeaponCmdWid = wid;
+			rec.lastWeaponCmdAt = now;
+		}
 	}
 	float fwd = Clamp(cmd.forwardMove, -1.0f, 1.0f) * 400.0f;
 	float side = Clamp(cmd.sideMove, -1.0f, 1.0f) * 400.0f;
@@ -1134,9 +1404,20 @@ void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
 	if (rec.lastThinkAt == 0 || msec < 5.0f) msec = 10.0f;
 	if (msec > 100.0f) msec = 100.0f;
 	rec.lastThinkAt = now;
+	// Write the desired view angles into the edict (PODBot style)
+	// and pass pev->v_angle itself.  PM_PlayerMove copies the
+	// usercmd angles back into v_angle (aiming/firing), but the
+	// visible model yaw (pev->angles) is only synced by the game
+	// for net clients - fake clients otherwise keep their spawn
+	// facing forever while internally "aiming" and firing forward.
 	float angles[3];
 	ToArr(cmd.viewAngles, angles);
-	g_engfuncs.pfnRunPlayerMove(rec.ent, angles, fwd, side, 0.0f,
+	for (int i = 0; i < 3; i++) {
+		rec.ent->v.v_angle[i] = angles[i];
+		rec.ent->v.angles[i] = angles[i];
+	}
+	rec.ent->v.angles[0] /= -3.0f; // HL player-model pitch convention
+	g_engfuncs.pfnRunPlayerMove(rec.ent, rec.ent->v.v_angle, fwd, side, 0.0f,
 		cmd.buttons, cmd.impulse, (unsigned char)(int)msec);
 }
 
@@ -1196,7 +1477,7 @@ void ManagerTick(float now)
 			CleanupRecord(i);
 			continue;
 		}
-		if (!rec->putInServer && now - rec->joinedAt > 10.0f) {
+		if (!rec->putInServer && now - rec->joinedAt > 20.0f) {
 			Log("bot \"%s\" never entered the game; removing.", rec->name);
 			KickRecord(rec);
 			CleanupRecord(i);
@@ -1222,6 +1503,11 @@ void ManagerTick(float now)
 	}
 	if (!g_state.mapActive) return;
 
+	// One-shot restart restore: once the remembered crowd is back,
+	// forget it so manual kicks stick afterwards.
+	if (g_state.rememberedBotCount > 0 && bots >= g_state.rememberedBotCount)
+		g_state.rememberedBotCount = 0;
+
 	int humans = CountClients(false);
 	int wantBots;
 	if (cfg.quota >= 0)
@@ -1229,14 +1515,23 @@ void ManagerTick(float now)
 	else if (cfg.autofill)
 		wantBots = cfg.maxBots;
 	else
-		wantBots = bots;
+		// Manual mode: maintain the current count, restoring the
+		// pre-restart crowd first (see OnServerDeactivate).
+		wantBots = bots > g_state.rememberedBotCount ? bots : g_state.rememberedBotCount;
 	wantBots = ClampInt(wantBots, 0, cfg.maxBots);
 	if (wantBots < cfg.minBots) wantBots = cfg.minBots;
+	g_state.maxClients = CurrentMaxClients();
 	int slotCap = g_state.maxClients - cfg.reserve - humans;
 	if (wantBots > slotCap) wantBots = slotCap < 0 ? 0 : slotCap;
 
 	if (bots < wantBots) {
-		if (now >= g_state.nextJoinAt && (g_state.navReady || !cfg.navAutobuild)) {
+		// Nav gate, with a restart failsafe: if the nav build failed
+		// (or is somehow still not ready 15s into the map), let bots
+		// join anyway - they direct-steer without a graph - instead
+		// of leaving the restarted server permanently botless.
+		bool navGate = g_state.navReady || !cfg.navAutobuild ||
+			now - g_state.mapActivatedAt > 15.0f;
+		if (now >= g_state.nextJoinAt && navGate) {
 			if (AddBot(-1.0f))
 				g_state.nextJoinAt = now + cfg.joinDelay;
 			else
@@ -1304,6 +1599,30 @@ void CmdKillBots()
 	Log("hlab_killbots: kicked %d bot(s).", n);
 }
 
+void CmdGetPos()
+{
+	char arg[64];
+	arg[0] = 0;
+	if (g_engfuncs.pfnCmd_Argc() > 1)
+		StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+	if (!arg[0]) {
+		Log("get_pos: usage: get_pos <playername|slot>  (quote names with spaces)");
+		return;
+	}
+	int index = 0;
+	edict_t *e = FindPlayerByArg(arg, &index);
+	if (!e) {
+		if (index < 0)
+			Log("get_pos: \"%s\" matches %d players - use the exact name or slot number.", arg, -index);
+		else
+			Log("get_pos: player \"%s\" not found.", arg);
+		return;
+	}
+	char buf[384];
+	FormatPlayerPos(e, index, buf, (int)sizeof(buf));
+	Log("get_pos: %s", buf);
+}
+
 void CmdStatus()
 {
 	ReadCvars();
@@ -1316,14 +1635,20 @@ void CmdStatus()
 	Log("map=%s nav=%s bots=%d humans=%d",
 		g_state.mapName, g_state.navReady ? "ready" : "NOT READY",
 		CountClients(true), CountClients(false));
+	Log("crowbar_throw=%d build=%s", cfg.crowbarThrow ? 1 : 0, HLAB_BUILD_STAMP);
 	for (int i = 1; i < 64; i++) {
 		BotRecord *rec = g_bots[i];
 		if (!rec) continue;
-		Log("  bot slot %d \"%s\" skill=%.0f%s goal=%d target=%d",
+		Log("  bot slot %d \"%s\" skill=%.0f%s goal=%d target=%d hp=%.0f pos=(%.0f,%.0f,%.0f)%s",
 			i, rec->name, rec->brain ? rec->brain->EffectiveSkill() : 0.0f,
 			rec->skillOverride >= 0.0f ? " [override]" : "",
 			rec->brain ? rec->brain->Goal() : -1,
-			rec->brain ? rec->brain->TargetIndex() : -1);
+			rec->brain ? rec->brain->TargetIndex() : -1,
+			rec->ent ? rec->ent->v.health : 0.0f,
+			rec->ent ? rec->ent->v.origin[0] : 0.0f,
+			rec->ent ? rec->ent->v.origin[1] : 0.0f,
+			rec->ent ? rec->ent->v.origin[2] : 0.0f,
+			rec->putInServer ? "" : " [connecting]");
 	}
 	Log("---------------------");
 }
@@ -1375,6 +1700,113 @@ void CmdBotSkill()
 	Log("bot \"%s\" skill override -> %.0f.", rec->name, rec->skillOverride);
 }
 
+
+// ------------------------------------------------------- thrown crowbars
+// Thrown crowbars hurt for real: players via direct health + the
+// game's own ClientKill (kill credited to the thrower).
+
+bool PointInExpandedBox(const Vec3 &p, edict_t *e, float pad)
+{
+	if (!e || e->free) return false;
+	// Prefer the engine-maintained world AABB when available.
+	Vec3 amn = ToVec(e->v.absmin);
+	Vec3 amx = ToVec(e->v.absmax);
+	if (amx.x > amn.x && amx.y > amn.y && amx.z > amn.z) {
+		return p.x >= amn.x - pad && p.x <= amx.x + pad &&
+		       p.y >= amn.y - pad && p.y <= amx.y + pad &&
+		       p.z >= amn.z - pad && p.z <= amx.z + pad;
+	}
+	Vec3 org = ToVec(e->v.origin);
+	Vec3 mn = ToVec(e->v.mins);
+	Vec3 mx = ToVec(e->v.maxs);
+	if (mn.x == 0.0f && mn.y == 0.0f && mn.z == 0.0f &&
+	    mx.x == 0.0f && mx.y == 0.0f && mx.z == 0.0f) {
+		int idx = EntIndex(e);
+		if (idx < 1 || idx >= 64) return false; // no hull known
+		mn = Vec3(-16, -16, -36);
+		mx = Vec3(16, 16, 36);
+	}
+	return p.x >= org.x + mn.x - pad && p.x <= org.x + mx.x + pad &&
+	       p.y >= org.y + mn.y - pad && p.y <= org.y + mx.y + pad &&
+	       p.z >= org.z + mn.z - pad && p.z <= org.z + mx.z + pad;
+}
+
+void DamagePlayerByCrowbar(edict_t *target, edict_t *owner, int dmg)
+{
+	if (!target || target->free || !owner || owner->free || target == owner) return;
+	if (!ClientAlive(&target->v)) return;
+	target->v.dmg_inflictor = owner;
+	target->v.health -= (float)dmg;
+	target->v.dmg_take = (float)dmg;
+	if (target->v.health <= 0.0f) {
+		// Lethal: credit the thrower, then let the game run its
+		// normal death path (death anim, notice, respawn).
+		owner->v.frags += 1.0f;
+		if (pfnOrigClientKill) pfnOrigClientKill(target);
+	}
+}
+
+void UpdateThrownProps(float now)
+{
+	float dt = gpGlobals ? gpGlobals->frametime : 0.01f;
+	if (dt < 0.001f) dt = 0.001f;
+	if (dt > 0.05f) dt = 0.05f;
+	for (int i = g_state.thrownProps.Size() - 1; i >= 0; i--) {
+		ThrownProp &tp = g_state.thrownProps[i];
+		edict_t *prop = tp.ent;
+		if (!prop || prop->free) {
+			g_state.thrownProps.RemoveSwap(i);
+			continue;
+		}
+		if (now >= tp.expiresAt) {
+			if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(prop);
+			g_state.thrownProps.RemoveSwap(i);
+			continue;
+		}
+		if (!tp.damaging) continue; // cosmetic props ride engine physics
+		Vec3 org = ToVec(prop->v.origin);
+		Vec3 vel = ToVec(prop->v.velocity);
+		vel.z -= 800.0f * 0.02f * dt; // essentially straight, hair of droop
+		Vec3 nw = org + vel * dt;
+		bool consumed = false;
+		// Contact first (clients).
+		for (int s = 1; s <= g_state.maxClients && s < 64 && !consumed; s++) {
+			edict_t *tgt = ClientEnt(s);
+			if (!GlobalIsClient(tgt, s) || tgt == tp.owner) continue;
+			if (!ClientAlive(&tgt->v)) continue;
+			if (PointInExpandedBox(nw, tgt, 8.0f)) {
+				DamagePlayerByCrowbar(tgt, tp.owner, 25);
+				consumed = true;
+			}
+		}
+		if (!consumed && g_engfuncs.pfnTraceLine) {
+			// Wall / world stop.
+			float a[3], b[3];
+			ToArr(org, a);
+			ToArr(nw, b);
+			TraceResult tr;
+			memset(&tr, 0, sizeof(tr));
+			g_engfuncs.pfnTraceLine(a, b, TRUE, prop, &tr);
+			if (tr.flFraction < 1.0f) {
+				nw = ToVec(tr.vecEndPos);
+				consumed = true;
+			}
+		}
+		float o[3];
+		ToArr(nw, o);
+		memcpy(prop->v.origin, o, sizeof(o));
+		float vv[3];
+		ToArr(vel, vv);
+		memcpy(prop->v.velocity, vv, sizeof(vv));
+		prop->v.angles[0] += 420.0f * dt; // end-over-end tumble
+		prop->v.angles[1] += 90.0f * dt;
+		if (consumed) {
+			if (g_engfuncs.pfnRemoveEntity) g_engfuncs.pfnRemoveEntity(prop);
+			g_state.thrownProps.RemoveSwap(i);
+		}
+	}
+}
+
 void CmdReload()
 {
 	// Re-exec the addon config and reload name/chat assets.
@@ -1402,6 +1834,8 @@ void RegisterServerCommands()
 	g_engfuncs.pfnAddServerCommand("hlab_setskill", CmdSetSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_botskill", CmdBotSkill);
 	g_engfuncs.pfnAddServerCommand("hlab_reload", CmdReload);
+	g_engfuncs.pfnAddServerCommand("get_pos", CmdGetPos);
+	g_engfuncs.pfnAddServerCommand("hlab_getpos", CmdGetPos);
 	g_state.cmdsRegistered = true;
 }
 
@@ -1457,13 +1891,20 @@ void ClearAllRecords()
 		CleanupRecord(i);
 	g_state.pickups.Free();
 	g_state.noises.Free();
+	g_state.thrownProps.Clear();
 	memset(g_state.prevFiring, 0, sizeof(g_state.prevFiring));
+	memset(g_state.prevAttack2, 0, sizeof(g_state.prevAttack2));
+	memset(g_state.nextPlayerThrowAt, 0, sizeof(g_state.nextPlayerThrowAt));
 }
 
 } // namespace
 
 // Original game-DLL entry point, set by the linked glue (see header).
 void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
+qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
+	const char *address, char rejectReason[128]) = NULL;
+void (*pfnOrigClientPutInServer)(edict_t *ent) = NULL;
+void (*pfnOrigClientKill)(edict_t *ent) = NULL;
 
 // ------------------------------------------------------------- logging
 void Log(const char *fmt, ...)
@@ -1495,7 +1936,7 @@ void LogDebug(const char *fmt, ...)
 void OnPluginAttach()
 {
 	EnsureInit();
-	Log("HL Advanced Bots loaded. Type 'hlab_status' in the server console.");
+	Log("HL Advanced Bots loaded (build " HLAB_BUILD_STAMP "). Type 'hlab_status' in the server console.");
 }
 
 void OnPluginDetach()
@@ -1520,14 +1961,20 @@ void OnServerActivate(int edictCount, int maxClients)
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
 	g_state.mapActive = true;
 	g_state.firstBloodDone = false;
+	g_state.thrownProps.Clear();
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
+	g_state.mapActivatedAt = gpGlobals->time;
 	g_state.nextJoinAt = gpGlobals->time + g_state.cfg.joinDelay * 1.5f;
 	BuildCurrentMapNav(false);
 }
 
 void OnServerDeactivate()
 {
+	// Remember how many bots were here so the next map/restart can
+	// bring the same crowd back (manual mode included).
+	g_state.rememberedBotCount = CountClients(true);
+	g_state.thrownProps.Clear();
 	ClearAllRecords();
 	g_state.mapActive = false;
 	g_state.navReady = false;
@@ -1544,7 +1991,7 @@ void OnClientPutInServer(edict_t *ent)
 	ApplyBotModel(*rec);
 	CopyNameFromClient(*rec);
 	MaybeSay(*rec, CountClients(true) <= 1 ? CH_GREET : CH_SPAWN, 0.55f);
-	LogDebug("bot \"%s\" entered slot %d", rec->name, index);
+	Log("bot \"%s\" entered slot %d", rec->name, index);
 }
 
 void OnClientDisconnect(edict_t *ent)
@@ -1570,14 +2017,192 @@ bool OnClientCommand(edict_t *ent)
 	if (!g_engfuncs.pfnCmd_Argv || !g_engfuncs.pfnClientPrintf) return false;
 	const char *cmd = g_engfuncs.pfnCmd_Argv(0);
 	if (!cmd) return false;
+	if (StrEqualCI(cmd, "get_pos") || StrEqualCI(cmd, "hlab_getpos")) {
+		// get_pos [playername|slot] - no argument reports your own
+		// position; names with spaces need quotes: get_pos "John Doe".
+		char arg[64];
+		arg[0] = 0;
+		if (g_engfuncs.pfnCmd_Argc && g_engfuncs.pfnCmd_Argc() > 1)
+			StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+		edict_t *target = ent;
+		int idx = EntIndex(ent);
+		if (arg[0]) {
+			int tIdx = 0;
+			edict_t *t = FindPlayerByArg(arg, &tIdx);
+			if (!t) {
+				char ebuf[256];
+				if (tIdx < 0)
+					Format(ebuf, (int)sizeof(ebuf),
+						"HLAB get_pos: \"%s\" matches %d players - use exact name or slot.\n", arg, -tIdx);
+				else
+					Format(ebuf, (int)sizeof(ebuf),
+						"HLAB get_pos: player \"%s\" not found.\n", arg);
+				g_engfuncs.pfnClientPrintf(ent, print_console, ebuf);
+				return true;
+			}
+			target = t;
+			idx = tIdx;
+		}
+		char pbuf[384];
+		FormatPlayerPos(target, idx, pbuf, (int)sizeof(pbuf));
+		if (target != ent && GlobalIsClient(ent, EntIndex(ent)) &&
+		    GlobalIsClient(target, idx)) {
+			char full[512];
+			Format(full, (int)sizeof(full), "HLAB get_pos: %s (%.0f units from you)\n",
+				pbuf, Distance(ToVec(ent->v.origin), ToVec(target->v.origin)));
+			g_engfuncs.pfnClientPrintf(ent, print_console, full);
+		} else {
+			char full[512];
+			Format(full, (int)sizeof(full), "HLAB get_pos: %s\n", pbuf);
+			g_engfuncs.pfnClientPrintf(ent, print_console, full);
+		}
+		return true;
+	}
 	if (!StrEqualCI(cmd, "hlab_status") && !StrEqualCI(cmd, "hlab_help"))
 		return false;
 	char buf[512];
 	Format(buf, (int)sizeof(buf),
-		"HLAB: %d bot(s) running, skill %.0f (%s). Server owners: see addons/hlab/hlab.cfg\n",
+		"HLAB: %d bot(s) running, skill %.0f (%s). Players: get_pos <playername|slot> shows a position.\n",
 		CountClients(true), EffectiveSkill(), SkillLevelName(g_state.cfg.difficulty));
 	g_engfuncs.pfnClientPrintf(ent, print_console, buf);
 	return true;
+}
+
+// One bot think + move.  Driven from OnStartFrame (PODBot style):
+// the engine calls PlayerPreThink in the middle of physics, after
+// this frame's movement was already decided, and some engine builds
+// skip PreThink for fake clients entirely.  StartFrame always runs.
+// Cosmetic crowbar toss: an idle crowbar bot occasionally
+// right-clicks (IN_ATTACK2) and flings a spinning crowbar prop.
+// The prop is a plain engine entity with the world crowbar model
+// (looked up, never precached - if the map lacks the model we
+// simply skip the prop), so no game spawn/precache hazards.  The
+// bot keeps its own crowbar; this is pure slapstick.
+bool UpdateCrowbarThrow(BotRecord &rec, const BotSense &sense, BotCmd &cmd)
+{
+	if (!g_state.cfg.crowbarThrow) return false;
+	float now = sense.now;
+	if (now < rec.crowbarThrowUntil) {
+		cmd.buttons |= 0x0800; // IN_ATTACK2 (right click)
+		return false;
+	}
+	if (sense.currentWeapon != WID_CROWBAR || cmd.engaging) return false;
+	if (now < rec.nextCrowbarThrowAt) return false;
+	for (int i = 0; i < sense.enemyCount; i++)
+		if (sense.enemies[i].visible && sense.enemies[i].alive) return false;
+	if (!g_state.rng.Chance(sense.frameDt * 0.025f)) return false; // ~every 40s idle
+	rec.crowbarThrowUntil = now + 0.18f;
+	rec.nextCrowbarThrowAt = now + g_state.rng.Range(18.0f, 45.0f);
+	cmd.buttons |= 0x0800; // IN_ATTACK2 (right click)
+	return true; // spawn the prop this frame
+}
+
+// Straight along the aim (no lobbed arc).  Damaging props are
+// integrated by UpdateThrownProps (MOVETYPE_NONE so the engine does
+// not fight us) and hurt on contact, credited to the thrower.
+void TossCrowbarProp(edict_t *ent, bool damaging)
+{
+	if (!ent || ent->free || !g_engfuncs.pfnCreateEntity || !g_engfuncs.pfnModelIndex) return;
+	int modelIndex = g_engfuncs.pfnModelIndex("models/w_crowbar.mdl");
+	if (modelIndex <= 0) return; // not precached on this map; stay safe
+	edict_t *prop = g_engfuncs.pfnCreateEntity();
+	if (!prop || prop->free) return;
+	Vec3 eye = EyePosOf(ent);
+	Vec3 fwd = AngleVectors(ent->v.v_angle[0], ent->v.v_angle[1]);
+	Vec3 org = eye + fwd * 28.0f;
+	org.z -= 4.0f;
+	if (g_engfuncs.pfnAllocString)
+		prop->v.classname = g_engfuncs.pfnAllocString("hlab_thrown_crowbar");
+	prop->v.modelindex = modelIndex;
+	prop->v.movetype = MOVETYPE_NONE;
+	prop->v.solid = SOLID_NOT;
+	prop->v.owner = ent;
+	float o[3];
+	ToArr(org, o);
+	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(prop, o);
+	else memcpy(prop->v.origin, o, sizeof(o));
+	Vec3 vel = fwd * (damaging ? 950.0f : 620.0f);
+	float v[3];
+	ToArr(vel, v);
+	memcpy(prop->v.velocity, v, sizeof(v));
+	prop->v.avelocity[0] = 0.0f;
+	prop->v.avelocity[1] = 0.0f;
+	prop->v.avelocity[2] = 0.0f;
+	prop->v.angles[0] = 0.0f;
+	prop->v.angles[1] = ent->v.v_angle[1];
+	prop->v.angles[2] = 0.0f;
+	ThrownProp tp;
+	tp.ent = prop;
+	tp.owner = ent;
+	tp.damaging = damaging;
+	tp.expiresAt = gpGlobals->time + (damaging ? 6.0f : 25.0f);
+	g_state.thrownProps.Push(tp);
+	while (g_state.thrownProps.Size() > 12) {
+		edict_t *old = g_state.thrownProps[0].ent;
+		if (old && !old->free && g_engfuncs.pfnRemoveEntity)
+			g_engfuncs.pfnRemoveEntity(old);
+		g_state.thrownProps.RemoveAt(0);
+	}
+	LogDebug("tossed a crowbar (slot %d, damaging=%d)", EntIndex(ent), damaging ? 1 : 0);
+}
+
+void BotThinkFrame(BotRecord &rec)
+{
+	if (!rec.brain || !rec.ent || rec.ent->free) return;
+	if (!g_engfuncs.pfnRunPlayerMove) return;
+	edict_t *ent = rec.ent;
+
+	BotSense sense;
+	BuildSense(rec, sense);
+	DetectPickupGains(rec, sense);
+	// Re-read gained ammo into this sense (DetectPickupGains filled rec).
+	memcpy(sense.ammoGained, rec.gainedAmmo, sizeof(sense.ammoGained));
+	memset(rec.gainedAmmo, 0, sizeof(rec.gainedAmmo));
+
+	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
+	BotCmd cmd;
+	rec.brain->Think(sense, world, cmd);
+	if (sense.alive) {
+		if (UpdateCrowbarThrow(rec, sense, cmd))
+			TossCrowbarProp(rec.ent, true);
+		ApplyCmd(rec, cmd);
+	} else {
+		// Dead: still feed a NEUTRAL usercmd every frame.  For fake
+		// clients the game's PlayerPreThink - which plays the death
+		// animation and triggers respawn - only runs inside
+		// RunPlayerMove processing; skipping it freezes corpses
+		// mid-animation and they never respawn.  Carry the corpse's
+		// current angles untouched, no moves/buttons: the game
+		// animates/owns the body, we just keep its think clock
+		// ticking (like a real dead client's idle usercmds).
+		float msec = Clamp(sense.frameDt * 1000.0f, 1.0f, 100.0f);
+		float cur[3];
+		for (int i = 0; i < 3; i++) cur[i] = rec.ent->v.v_angle[i];
+		rec.lastThinkAt = sense.now;
+		g_engfuncs.pfnRunPlayerMove(rec.ent, cur, 0.0f, 0.0f, 0.0f, 0, 0,
+			(unsigned char)(int)msec);
+	}
+
+	// Chat reactions.
+	Bot *brain = rec.brain;
+	if (brain->JustSpawned()) {
+		brain->ClearJustSpawned();
+		MaybeSay(rec, CH_SPAWN, 0.3f);
+	}
+	if (brain->LastKillTime() > rec.lastKillSeen) {
+		rec.lastKillSeen = brain->LastKillTime();
+		float chance = brain->Params().chatChance * 0.8f;
+		if (!g_state.firstBloodDone) {
+			g_state.firstBloodDone = true;
+			MaybeSay(rec, CH_FIRST, 0.9f);
+		} else {
+			MaybeSay(rec, CH_KILL, chance);
+		}
+	}
+	// Death transition chat.
+	if (rec.wasAlive && !sense.alive)
+		MaybeSay(rec, CH_DEATH, 0.5f);
+	rec.wasAlive = sense.alive;
 }
 
 void OnPlayerPreThink(edict_t *ent)
@@ -1585,41 +2210,23 @@ void OnPlayerPreThink(edict_t *ent)
 	int index = EntIndex(ent);
 	if (index < 1 || index >= 64) return;
 	BotRecord *rec = g_bots[index];
-	if (!rec || !rec->brain || rec->ent != ent) return;
-	if (!g_engfuncs.pfnRunPlayerMove) return;
-
-	BotSense sense;
-	BuildSense(*rec, sense);
-	DetectPickupGains(*rec, sense);
-	// Re-read gained ammo into this sense (DetectPickupGains filled rec).
-	memcpy(sense.ammoGained, rec->gainedAmmo, sizeof(sense.ammoGained));
-	memset(rec->gainedAmmo, 0, sizeof(rec->gainedAmmo));
-
-	EngineBotWorld world(ent, &g_state.graph, &g_tracer);
-	BotCmd cmd;
-	rec->brain->Think(sense, world, cmd);
-	ApplyCmd(*rec, cmd);
-
-	// Chat reactions.
-	Bot *brain = rec->brain;
-	if (brain->JustSpawned()) {
-		brain->ClearJustSpawned();
-		MaybeSay(*rec, CH_SPAWN, 0.3f);
+	if (rec && rec->ent == ent) {
+		if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
+		MarkBotFlags(ent); // game spawn/respawn clears FL_FAKECLIENT; restore
+		return;
 	}
-	if (brain->LastKillTime() > rec->lastKillSeen) {
-		rec->lastKillSeen = brain->LastKillTime();
-		float chance = brain->Params().chatChance * 0.8f;
-		if (!g_state.firstBloodDone) {
-			g_state.firstBloodDone = true;
-			MaybeSay(*rec, CH_FIRST, 0.9f);
-		} else {
-			MaybeSay(*rec, CH_KILL, chance);
-		}
-	}
-	// Death transition chat.
-	if (rec->wasAlive && !sense.alive)
-		MaybeSay(*rec, CH_DEATH, 0.5f);
-	rec->wasAlive = sense.alive;
+	// Human player: right-clicking with the crowbar out tosses a
+	// crowbar too (same gag as the bots, on press edge, 1.5s cooldown).
+	bool atk2 = (ent->v.button & 0x0800) != 0; // IN_ATTACK2
+	bool pressed = atk2 && !g_state.prevAttack2[index];
+	g_state.prevAttack2[index] = atk2;
+	if (!pressed || !g_state.cfg.crowbarThrow) return;
+	if (!ClientAlive(&ent->v)) return;
+	if (WidFromViewModel(Sz(ent->v.viewmodel)) != WID_CROWBAR) return;
+	float now = gpGlobals ? gpGlobals->time : 0.0f;
+	if (now < g_state.nextPlayerThrowAt[index]) return;
+	g_state.nextPlayerThrowAt[index] = now + 1.5f;
+	TossCrowbarProp(ent, true);
 }
 
 void OnStartFrame()
@@ -1631,6 +2238,20 @@ void OnStartFrame()
 	if (now >= g_state.nextManagerAt) {
 		g_state.nextManagerAt = now + 0.5f;
 		ManagerTick(now);
+	}
+
+	// Drive every bot that is in the game: think + RunPlayerMove,
+	// once per frame (PODBot style).  Fake clients get no usercmds
+	// from the engine, so without this they stand at the world
+	// origin forever even after a successful PutInServer.
+	if (g_state.mapActive && g_engfuncs.pfnRunPlayerMove) {
+		UpdateThrownProps(now);
+		for (int i = 1; i < 64; i++) {
+			BotRecord *rec = g_bots[i];
+			if (!rec || !rec->putInServer || !rec->ent || rec->ent->free) continue;
+			MarkBotFlags(rec->ent);
+			BotThinkFrame(*rec);
+		}
 	}
 }
 

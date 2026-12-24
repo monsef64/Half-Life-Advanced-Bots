@@ -6,7 +6,7 @@ How the plugin is put together, and why. For user-facing docs see
 ## Overview
 
 ```
- HLDS (build 10211, i386)
+ HLDS (builds 4554+, i386)
  └─ Metamod
      └─ HLAB plugin (hlab_i386.so)
          ├─ meta_api.cpp    Metamod ABI: Meta_Query/Attach/Detach
@@ -29,8 +29,12 @@ natively against fakes (`tests/test_hlab.cpp`).
 
 ## Per-frame data flow
 
-1. **Engine** calls game-DLL `PlayerPreThink` for every player; our
-   metamod hook intercepts bots first.
+1. **Engine** calls `StartFrame` every frame; our hook thinks and
+   drives each in-game bot from there (PODBot style - fake clients
+   get no usercmds, and `PlayerPreThink` is mid-physics / skipped
+   for fake clients on some builds).  Bots are put into the game
+   at add time by calling the game DLL's `ClientConnect` +
+   `ClientPutInServer` for the `CreateFakeClient` slot.
 2. **Adapter** (`BuildSense`) snapshots the world for that bot:
    self state (origin/velocity/health/armour/weapon mask/viewmodel
    weapon/flags), other clients (with a staggered per-enemy LOS cache
@@ -51,7 +55,7 @@ Server-level work (quota, noise scan, cvar reads) runs in
 
 ## Why a Metamod plugin (not a game-DLL mod)?
 
-- Works on the *stock* HLDS 10211 server with any `valve` game DLL;
+- Works on the *stock* HLDS servers (build 4554+) with any `valve` game DLL;
   server owners keep their existing setup (Metamod/AMXX).
 - `pfnCreateFakeClient` + `pfnRunPlayerMove` are the proven GoldSrc
   bot API (PodBot/YaPB lineage).
@@ -132,24 +136,3 @@ counter-clockwise, pitch positive = look down.
 - **Waypoints overrides**: the `.nav` cache is a plain binary format
   (see `navgraph.cpp` `Save/Load`); tools can already read it back.
 
-## Standalone shim variant (`src/shim_glue.cpp`)
-
-The same `engine_bot.cpp` core also links into a Metamod-free game
-DLL. The engine loads the shim as the game DLL (the `hlab` mod's
-`dlls/hl_i386.so` via `liblist.gam` + `fallback_dir "valve"`, or
-drop-in over `valve/dlls/hl_i386.so`); the shim `dlopen()`s Valve's
-original DLL, forwards `GiveFnptrsToDll`, copies its
-`DLL_FUNCTIONS` table verbatim, and overwrites the same ten entries
-the Metamod glue hooks (`dllapi.cpp`), calling the originals through
-the copied table. Original-DLL lookup order: `$HLAB_ORIGDLL`,
-`<gamedir>/dlls/hl_i386.orig.so`, `valve/dlls/hl_i386.orig.so`,
-`valve/dlls/hl_i386.so` (the gamedir's own `hl_i386.so` is never
-tried - that would be the shim itself; a self-pointer check in
-`TryLoadOriginal` guards this regardless). Loading/forwarding is
-lazy and idempotent because the engine may call `GetEntityAPI2`
-before or after `GiveFnptrsToDll`. `pfnOrigClientUserInfoChanged`
-(section above) is wired to the original's table entry here, just as
-the Metamod glue wires it from `gpGamedllFuncs`. Asset resolution
-(`ResolveAddonDir`) probes `<gamedir>/names.txt` first, so the mod
-folder layout (`hlab.cfg`, `names.txt`, `chat.txt`, `nav/`) works
-unchanged; the metamod `addons/hlab/` layout remains the fallback.
