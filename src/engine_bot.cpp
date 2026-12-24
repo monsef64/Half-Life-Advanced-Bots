@@ -131,11 +131,14 @@ struct BotRecord {
 	int lastDamager;
 	float lastKillSeen;
 	float lastChatAt;
+	float lastWeaponCmdAt; // stuffcmd throttle (see ApplyCmd)
+	int lastWeaponCmdWid;
 	BotRecord()
 		: ent(NULL), index(-1), brain(NULL), skillOverride(-1), appliedSkill(-999.0f),
 		  lastHealth(100), wasAlive(false), putInServer(false), joinedAt(0),
 		  lastThinkAt(0), nextPickupCheck(0), lastDamageAt(-1000), lastDamager(-1),
-		  lastKillSeen(-1000), lastChatAt(-100)
+		  lastKillSeen(-1000), lastChatAt(-100),
+		  lastWeaponCmdAt(-1000.0f), lastWeaponCmdWid(-1)
 	{
 		name[0] = 0;
 		memset(gainedAmmo, 0, sizeof(gainedAmmo));
@@ -715,7 +718,7 @@ void MaybeSay(BotRecord &rec, int category, float chance)
 	StrCopy(clean, (int)sizeof(clean), line);
 	for (int i = 0; clean[i]; i++)
 		if (clean[i] == '"' || clean[i] == '\n') clean[i] = '\'';
-	g_engfuncs.pfnClientCommand(rec.ent, "say \"%s\"", clean);
+	g_engfuncs.pfnClientCommand(rec.ent, "say \"%s\"\n", clean);
 	g_state.lastChatAt = now;
 	rec.lastChatAt = now;
 }
@@ -1219,7 +1222,17 @@ void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
 	if (!rec.ent) return;
 	float now = gpGlobals->time;
 	if (cmd.weaponCmd[0]) {
-		g_engfuncs.pfnClientCommand(rec.ent, "%s", cmd.weaponCmd);
+		// pfnClientCommand is the engine stuffcmd path: the string
+		// MUST end in '\n' (or ';') or the engine rejects it with
+		// "Tried to stuff bad command ...".  The brain re-requests
+		// the switch every frame while it is pending, so throttle
+		// reissues to keep a failed switch from flooding console.
+		int wid = WidFromConsoleCmd(cmd.weaponCmd);
+		if (wid != rec.lastWeaponCmdWid || now - rec.lastWeaponCmdAt >= 0.25f) {
+			g_engfuncs.pfnClientCommand(rec.ent, "%s\n", cmd.weaponCmd);
+			rec.lastWeaponCmdWid = wid;
+			rec.lastWeaponCmdAt = now;
+		}
 	}
 	float fwd = Clamp(cmd.forwardMove, -1.0f, 1.0f) * 400.0f;
 	float side = Clamp(cmd.sideMove, -1.0f, 1.0f) * 400.0f;
@@ -1227,9 +1240,20 @@ void ApplyCmd(BotRecord &rec, const BotCmd &cmd)
 	if (rec.lastThinkAt == 0 || msec < 5.0f) msec = 10.0f;
 	if (msec > 100.0f) msec = 100.0f;
 	rec.lastThinkAt = now;
+	// Write the desired view angles into the edict (PODBot style)
+	// and pass pev->v_angle itself.  PM_PlayerMove copies the
+	// usercmd angles back into v_angle (aiming/firing), but the
+	// visible model yaw (pev->angles) is only synced by the game
+	// for net clients - fake clients otherwise keep their spawn
+	// facing forever while internally "aiming" and firing forward.
 	float angles[3];
 	ToArr(cmd.viewAngles, angles);
-	g_engfuncs.pfnRunPlayerMove(rec.ent, angles, fwd, side, 0.0f,
+	for (int i = 0; i < 3; i++) {
+		rec.ent->v.v_angle[i] = angles[i];
+		rec.ent->v.angles[i] = angles[i];
+	}
+	rec.ent->v.angles[0] /= -3.0f; // HL player-model pitch convention
+	g_engfuncs.pfnRunPlayerMove(rec.ent, rec.ent->v.v_angle, fwd, side, 0.0f,
 		cmd.buttons, cmd.impulse, (unsigned char)(int)msec);
 }
 
