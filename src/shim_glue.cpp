@@ -146,6 +146,13 @@ void shim_ClientCommand(edict_t *pEntity)
 	if (g_origFuncs.pfnClientCommand) g_origFuncs.pfnClientCommand(pEntity);
 }
 
+int shim_Spawn(edict_t *pent)
+{
+	// Same precache-window trick as the Metamod glue (see dllapi).
+	OnEntitySpawnPrecache(pent);
+	return g_origFuncs.pfnSpawn ? g_origFuncs.pfnSpawn(pent) : 0;
+}
+
 void shim_ServerActivate(edict_t *pEdictList, int edictCount, int clientMax)
 {
 	if (g_origFuncs.pfnServerActivate)
@@ -384,6 +391,7 @@ C_DLLEXPORT int GetEntityAPI2(DLL_FUNCTIONS *pFunctionTable, int *interfaceVersi
 	// forwards to Valve's code), then splice in our hooks.
 	memcpy(pFunctionTable, &g_origFuncs, sizeof(DLL_FUNCTIONS));
 	pFunctionTable->pfnGameInit = shim_GameInit;
+	pFunctionTable->pfnSpawn = shim_Spawn;
 	pFunctionTable->pfnClientDisconnect = shim_ClientDisconnect;
 	pFunctionTable->pfnClientKill = shim_ClientKill;
 	pFunctionTable->pfnClientPutInServer = shim_ClientPutInServer;

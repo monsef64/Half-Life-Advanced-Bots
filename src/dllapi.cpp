@@ -47,6 +47,18 @@ static void mm_ClientCommand(edict_t *pEntity)
 	SET_META_RESULT(MRES_HANDLED);
 }
 
+static int mm_Spawn(edict_t *pent)
+{
+	// Precaching is only legal inside spawn functions; the first
+	// map-load spawn is our window to precache the gargantua
+	// assets (its runtime Spawn would otherwise Host_Error).
+	OnEntitySpawnPrecache(pent);
+	int ret = 0;
+	if (gpGamedllFuncs && MDLL_Spawn) ret = MDLL_Spawn(pent);
+	SET_META_RESULT(MRES_HANDLED);
+	return ret;
+}
+
 static void mm_ServerActivate(edict_t *pEdictList, int edictCount, int clientMax)
 {
 	if (gpGamedllFuncs && MDLL_ServerActivate)
@@ -80,7 +92,7 @@ static void mm_StartFrame(void)
 static DLL_FUNCTIONS gFunctionTable =
 {
 	mm_GameInit,            // pfnGameInit
-	NULL,                   // pfnSpawn
+	mm_Spawn,               // pfnSpawn
 	NULL,                   // pfnThink
 	NULL,                   // pfnUse
 	NULL,                   // pfnTouch

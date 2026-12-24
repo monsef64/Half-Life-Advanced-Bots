@@ -275,6 +275,14 @@ void Bot::SetPathGoal(const BotSense &sense, IBotWorld &world, const Vec3 &goalP
 	m_nextRepath = m_now + m_rng.Range(2.5f, 5.0f);
 }
 
+// Gargantuas shrug off bullets in the game DLL (99% resist; only
+// blast/energy/crush/mortar damage them).  While one is up, bots
+// prefer weapons that actually hurt it and hunt for them.
+static bool WeaponHurtsGarg(int wid)
+{
+	return wid == WID_RPG || wid == WID_GAUSS || wid == WID_EGON;
+}
+
 void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 {
 	(void)force;
@@ -322,7 +330,9 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 		if (!(sense.weaponsMask & (1 << w))) continue;
 		const WeaponInfo *wi = GetWeaponInfo(w);
 		if (wi->ammoPool >= 0 && m_ammoEst[wi->ammoPool] <= 0) continue;
-		if (w != WID_CROWBAR) hasUsableGun = true;
+		if (w != WID_CROWBAR &&
+		    (!sense.gargActive || WeaponHurtsGarg(w)))
+			hasUsableGun = true;
 		if (wi->scoreBase > ownedBest) ownedBest = wi->scoreBase;
 	}
 	{
@@ -360,6 +370,7 @@ void Bot::DecideGoal(const BotSense &sense, IBotWorld &world, bool force)
 		if (!hasUsableGun) {
 			for (int w = WID_GLOCK; w < WID_COUNT; w++) {
 				if (!(sense.weaponsMask & (1 << w))) continue;
+				if (sense.gargActive && !WeaponHurtsGarg(w)) continue;
 				int pool = GetWeaponInfo(w)->ammoPool;
 				if (pool >= 0 && m_ammoEst[pool] < 4.0f) { wantPool[pool] = true; anyWant = true; }
 			}
@@ -447,6 +458,9 @@ int Bot::BestWeaponForRange(float dist, const BotSense &sense) const
 		if (!(sense.weaponsMask & (1 << w))) continue;
 		const WeaponInfo *wi = GetWeaponInfo(w);
 		if (w == WID_HANDGRENADE || w == WID_SATCHEL || w == WID_TRIPMINE) continue;
+		// Bullets just ricochet off a gargantua: only blast/energy
+		// weapons (plus crowbar as last resort) while one is up.
+		if (sense.gargActive && w != WID_CROWBAR && !WeaponHurtsGarg(w)) continue;
 		if (wi->ammoPool >= 0 && m_ammoEst[wi->ammoPool] <= 0.0f) continue;
 		float score = wi->scoreBase;
 		if (dist > 0.0f) {

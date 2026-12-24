@@ -202,19 +202,20 @@ struct EngineState {
 	Vec<PickupEnt> pickups;
 	Vec<NoiseEvent> noises;
 	Vec<ThrownProp> thrownProps; // thrown crowbars (damaging or cosmetic)
-	edict_t *gargEnt;            // live gargantua, NULL when none
-	float nextGargCheckAt;       // spawn/enemy-refresh throttle
 	bool prevFiring[64];
 	bool prevAttack2[64]; // human crowbar-toss edge detection
 	float nextPlayerThrowAt[64];
 	float mapActivatedAt;
 	int rememberedBotCount; // bots present at last deactivation (restart restore)
+	edict_t *gargEnt;            // live gargantua, NULL when none
+	float nextGargCheckAt;       // spawn/enemy-refresh throttle
+	bool bossAssetsPrecached;    // garg assets precached this map
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
 		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
-		  gargEnt(NULL), nextGargCheckAt(0.0f)
+		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -1603,6 +1604,9 @@ void CmdBotSkill()
 // the thrower), the gargantua via a point env_explosion (the only
 // plugin-reachable route into the monster's TakeDamage/Killed).
 
+// OnEntitySpawnPrecache lives in the outer hlab namespace below
+// (the glue files call it; internal linkage would break the link).
+
 bool GargantuaAlive()
 {
 	edict_t *g = g_state.gargEnt;
@@ -1612,6 +1616,15 @@ bool GargantuaAlive()
 bool PointInExpandedBox(const Vec3 &p, edict_t *e, float pad)
 {
 	if (!e || e->free) return false;
+	// Prefer the engine-maintained world AABB (the gargantua's
+	// collision box is +-80 x 214, much bigger than its hull).
+	Vec3 amn = ToVec(e->v.absmin);
+	Vec3 amx = ToVec(e->v.absmax);
+	if (amx.x > amn.x && amx.y > amn.y && amx.z > amn.z) {
+		return p.x >= amn.x - pad && p.x <= amx.x + pad &&
+		       p.y >= amn.y - pad && p.y <= amx.y + pad &&
+		       p.z >= amn.z - pad && p.z <= amx.z + pad;
+	}
 	Vec3 org = ToVec(e->v.origin);
 	Vec3 mn = ToVec(e->v.mins);
 	Vec3 mx = ToVec(e->v.maxs);
@@ -1670,6 +1683,12 @@ void ExplodeAtForDamage(const Vec3 &pos, edict_t *owner, int magnitude)
 
 edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 {
+	if (!g_state.bossAssetsPrecached) {
+		// CGargantua::Spawn precaches; at runtime that is a fatal
+		// Host_Error.  Never spawn unprecached.
+		Log("hlab_garg: gargantua assets not precached on this map; refusing to spawn (would crash).");
+		return NULL;
+	}
 	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString || !pfnOrigSpawn)
 		return NULL;
 	edict_t *g = g_engfuncs.pfnCreateNamedEntity(
@@ -1998,6 +2017,52 @@ void ClearAllRecords()
 
 } // namespace
 
+// Runs inside the game DLL's pfnSpawn during map load - the only
+// window where the engine permits precaching.  CGargantua::Spawn
+// precaches its model/sounds/sprites; calling Spawn at runtime
+// (From hlab_garg) without this crashes the server with
+// "Precache can only be done in spawn functions".  One-shot.
+void OnEntitySpawnPrecache(edict_t *ent)
+{
+	(void)ent;
+	if (g_state.bossAssetsPrecached) return;
+	if (!g_engfuncs.pfnPrecacheModel || !g_engfuncs.pfnPrecacheSound) return;
+	g_state.bossAssetsPrecached = true;
+	static const char *const kModels[] = {
+		"models/garg.mdl",
+		"sprites/gargeye1.spr",
+		"sprites/xbeam3.spr",
+		"models/metalplategibs.mdl",
+		"models/w_crowbar.mdl", // thrown-crowbar prop
+	};
+	for (size_t i = 0; i < sizeof(kModels) / sizeof(kModels[0]); i++)
+		g_engfuncs.pfnPrecacheModel(kModels[i]);
+	static const char *const kSounds[] = {
+		"weapons/mine_charge.wav",
+		"zombie/claw_strike1.wav", "zombie/claw_strike2.wav",
+		"zombie/claw_strike3.wav",
+		"garg/gar_flameoff1.wav", "garg/gar_flameon1.wav",
+		"garg/gar_flamerun1.wav",
+		"zombie/claw_miss1.wav", "zombie/claw_miss2.wav",
+		"debris/metal4.wav", "debris/metal6.wav",
+		"weapons/ric4.wav", "weapons/ric5.wav",
+		"garg/gar_step1.wav", "garg/gar_step2.wav",
+		"garg/gar_idle1.wav", "garg/gar_idle2.wav", "garg/gar_idle3.wav",
+		"garg/gar_idle4.wav", "garg/gar_idle5.wav",
+		"garg/gar_attack1.wav", "garg/gar_attack2.wav",
+		"garg/gar_attack3.wav",
+		"garg/gar_alert1.wav", "garg/gar_alert2.wav",
+		"garg/gar_alert3.wav",
+		"garg/gar_pain1.wav", "garg/gar_pain2.wav", "garg/gar_pain3.wav",
+		"garg/gar_stomp1.wav",
+		"garg/gar_breathe1.wav", "garg/gar_breathe2.wav",
+		"garg/gar_breathe3.wav",
+	};
+	for (size_t i = 0; i < sizeof(kSounds) / sizeof(kSounds[0]); i++)
+		g_engfuncs.pfnPrecacheSound(kSounds[i]);
+	Log("gargantua assets precached for this map.");
+}
+
 // Original game-DLL entry point, set by the linked glue (see header).
 void (*pfnOrigClientUserInfoChanged)(edict_t *ent, char *infobuffer) = NULL;
 qboolean (*pfnOrigClientConnect)(edict_t *ent, const char *name,
@@ -2079,6 +2144,7 @@ void OnServerDeactivate()
 	// bring the same crowd back (manual mode included).
 	g_state.rememberedBotCount = CountClients(true);
 	g_state.gargEnt = NULL;
+	g_state.bossAssetsPrecached = false; // re-precache next map load
 	g_state.thrownProps.Clear();
 	ClearAllRecords();
 	g_state.mapActive = false;
