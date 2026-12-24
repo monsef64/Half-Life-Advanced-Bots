@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24c"
+#define HLAB_BUILD_STAMP "2026-12-24d"
 
 namespace {
 
@@ -214,12 +214,15 @@ struct EngineState {
 	edict_t *gargEnt;            // live gargantua, NULL when none
 	float nextGargCheckAt;       // spawn/enemy-refresh throttle
 	bool bossAssetsPrecached;    // garg assets precached this map
+	bool gargQueued;             // spawn requested before precache; retry each map
+	float gargSpawnAt;
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
 		  mapActive(false), nextJoinAt(0), nextManagerAt(0), lastChatAt(-100),
 		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
-		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false)
+		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false),
+		  gargQueued(false), gargSpawnAt(0.0f)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -1144,6 +1147,7 @@ void DetectPickupGains(BotRecord &rec, const BotSense &senseLike)
 }
 
 bool GargantuaAlive(); // defined with the gargantua helpers below
+bool SpawnGargantuaEvent();
 
 void BuildSense(BotRecord &rec, BotSense &sense)
 {
@@ -1754,9 +1758,10 @@ edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 	int gargModel = g_engfuncs.pfnModelIndex
 		? g_engfuncs.pfnModelIndex("models/garg.mdl") : 0;
 	if (gargModel <= 0) {
+		g_state.gargQueued = true;
 		Log("hlab_garg: models/garg.mdl NOT precached (our flag=%d). "
-		    "Precache windows (map-load spawn / ServerActivate) did not run - "
-		    "refusing to spawn (would crash). Change map or restart, then retry.",
+		    "Refusing to spawn now (would crash); queued - will spawn "
+		    "automatically at the next map load once precached.",
 		    g_state.bossAssetsPrecached ? 1 : 0);
 		return NULL;
 	}
@@ -1931,6 +1936,7 @@ bool SpawnGargantuaEvent()
 		return false;
 	}
 	g_state.gargEnt = g;
+	g_state.gargQueued = false;
 	g_state.nextGargCheckAt = 0.0f;
 	Log("A GARGANTUA has appeared at the helicopter pad! Everyone get it!");
 	return true;
@@ -1952,6 +1958,13 @@ void UpdateGargantua(float now)
 		g = NULL;
 	}
 	if (!g) {
+		// Queued spawn from an earlier request that found the
+		// assets unprecached: retry now that a map load ran.
+		if (g_state.gargQueued && g_state.mapActive &&
+		    now >= g_state.gargSpawnAt) {
+			g_state.gargQueued = false;
+			SpawnGargantuaEvent();
+		}
 		// Auto mode: keep one up while hlab_gargantua is 1.
 		if (g_state.cfg.gargantua && g_state.mapActive && g_state.cfg.enable &&
 		    now >= g_state.nextGargCheckAt && now > g_state.mapActivatedAt + 3.0f) {
@@ -2272,6 +2285,12 @@ void OnPluginDetach()
 void OnGameInit()
 {
 	EnsureInit();
+	// The game precaches all its weapon assets in GameInit - the
+	// one precache window that works on every engine build, and
+	// the registrations persist.  Use it for the gargantua assets
+	// so a runtime spawn can never hit the "precache only in
+	// spawn functions" Host_Error.
+	OnEntitySpawnPrecache(NULL, "GameInit");
 	if (gpGlobals)
 		g_state.maxClients = gpGlobals->maxClients > 0 ? gpGlobals->maxClients : 32;
 }
@@ -2283,6 +2302,8 @@ void OnServerActivate(int edictCount, int maxClients)
 	// ServerActivate, so precaching is legal here too - the
 	// fallback window if the pfnSpawn hook never fired.
 	OnEntitySpawnPrecache(NULL, "ServerActivate fallback");
+	if (g_state.gargQueued && gpGlobals)
+		g_state.gargSpawnAt = gpGlobals->time + 1.5f;
 	ClearAllRecords();
 	g_state.edictCount = edictCount;
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
@@ -2349,6 +2370,14 @@ bool OnClientCommand(edict_t *ent)
 	if (!g_engfuncs.pfnCmd_Argv || !g_engfuncs.pfnClientPrintf) return false;
 	const char *cmd = g_engfuncs.pfnCmd_Argv(0);
 	if (!cmd) return false;
+	if (StrEqualCI(cmd, "hlab_garg")) {
+		// Any player can call the gargantua from their own console.
+		bool ok = SpawnGargantuaEvent();
+		g_engfuncs.pfnClientPrintf(ent, print_console,
+			ok ? "HLAB: gargantua spawned! Everyone get it!\n"
+			   : "HLAB: gargantua spawn failed (see server console).\n");
+		return true;
+	}
 	if (!StrEqualCI(cmd, "hlab_status") && !StrEqualCI(cmd, "hlab_help"))
 		return false;
 	char buf[512];
