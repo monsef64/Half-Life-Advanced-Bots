@@ -18,6 +18,10 @@
 
 namespace hlab {
 
+// Build stamp printed at load so console logs prove which .so is
+// actually running (metamod does not reload plugins on map change).
+#define HLAB_BUILD_STAMP "2026-12-24c"
+
 namespace {
 
 // ------------------------------------------------------------- utilities
@@ -1585,9 +1589,10 @@ void CmdStatus()
 	Log("map=%s nav=%s bots=%d humans=%d",
 		g_state.mapName, g_state.navReady ? "ready" : "NOT READY",
 		CountClients(true), CountClients(false));
-	Log("gargantua=%s (auto=%d) crowbar_throw=%d",
+	Log("gargantua=%s (auto=%d) garg.mdl=%d crowbar_throw=%d build=%s",
 		GargantuaAlive() ? "UP" : "off", cfg.gargantua ? 1 : 0,
-		cfg.crowbarThrow ? 1 : 0);
+		g_engfuncs.pfnModelIndex ? g_engfuncs.pfnModelIndex("models/garg.mdl") : -1,
+		cfg.crowbarThrow ? 1 : 0, HLAB_BUILD_STAMP);
 	for (int i = 1; i < 64; i++) {
 		BotRecord *rec = g_bots[i];
 		if (!rec) continue;
@@ -1741,17 +1746,36 @@ void ExplodeAtForDamage(const Vec3 &pos, edict_t *owner, int magnitude)
 
 edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 {
-	if (!g_state.bossAssetsPrecached) {
-		// CGargantua::Spawn precaches; at runtime that is a fatal
-		// Host_Error.  Never spawn unprecached.
-		Log("hlab_garg: gargantua assets not precached on this map; refusing to spawn (would crash).");
+	// Ground truth: is models/garg.mdl actually in the precache
+	// table?  CGargantua::Spawn precaches it internally - calling
+	// Spawn for a not-yet-precached model at runtime is a fatal
+	// Host_Error, while an already-precached one returns fine.
+	// (Our own precache flag is only a hint; this check is fact.)
+	int gargModel = g_engfuncs.pfnModelIndex
+		? g_engfuncs.pfnModelIndex("models/garg.mdl") : 0;
+	if (gargModel <= 0) {
+		Log("hlab_garg: models/garg.mdl NOT precached (our flag=%d). "
+		    "Precache windows (map-load spawn / ServerActivate) did not run - "
+		    "refusing to spawn (would crash). Change map or restart, then retry.",
+		    g_state.bossAssetsPrecached ? 1 : 0);
 		return NULL;
 	}
-	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString || !pfnOrigSpawn)
+	if (!g_engfuncs.pfnCreateNamedEntity || !g_engfuncs.pfnAllocString || !pfnOrigSpawn) {
+		Log("hlab_garg: missing engine/game entry points "
+		    "(CreateNamedEntity=%d AllocString=%d Spawn=%d).",
+		    g_engfuncs.pfnCreateNamedEntity ? 1 : 0,
+		    g_engfuncs.pfnAllocString ? 1 : 0,
+		    pfnOrigSpawn ? 1 : 0);
 		return NULL;
+	}
 	edict_t *g = g_engfuncs.pfnCreateNamedEntity(
 		g_engfuncs.pfnAllocString("monster_gargantua"));
-	if (!g || g->free) return NULL;
+	if (!g || g->free) {
+		Log("hlab_garg: pfnCreateNamedEntity(monster_gargantua) failed.");
+		return NULL;
+	}
+	Log("hlab_garg: created gargantua edict %d (garg.mdl index %d), spawning...",
+	    EntIndex(g), gargModel);
 	float o[3];
 	ToArr(pos, o);
 	if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
@@ -2039,8 +2063,9 @@ void UpdateThrownProps(float now)
 void CmdGarg()
 {
 	ReadCvars();
-	Log("hlab_garg requested (precached=%d).",
-	    g_state.bossAssetsPrecached ? 1 : 0);
+	Log("hlab_garg requested (precached=%d, garg.mdl index=%d).",
+	    g_state.bossAssetsPrecached ? 1 : 0,
+	    g_engfuncs.pfnModelIndex ? g_engfuncs.pfnModelIndex("models/garg.mdl") : -1);
 	if (GargantuaAlive()) {
 		Log("hlab_garg: a gargantua is already up (health %.0f).",
 		    g_state.gargEnt->v.health);
@@ -2145,9 +2170,16 @@ void ClearAllRecords()
 // precaches its model/sounds/sprites; calling Spawn at runtime
 // (From hlab_garg) without this crashes the server with
 // "Precache can only be done in spawn functions".  One-shot.
-void OnEntitySpawnPrecache(edict_t *ent)
+static bool s_precacheHookLogged = false;
+
+void OnEntitySpawnPrecache(edict_t *ent, const char *where)
 {
-	(void)ent;
+	if (!s_precacheHookLogged) {
+		s_precacheHookLogged = true;
+		Log("gargantua precache hook fired via %s (ent '%s').",
+		    where ? where : "?",
+		    ent && !ent->free ? Sz(ent->v.classname) : "(none)");
+	}
 	if (g_state.bossAssetsPrecached) return;
 	if (!g_engfuncs.pfnPrecacheModel || !g_engfuncs.pfnPrecacheSound) return;
 	g_state.bossAssetsPrecached = true;
@@ -2183,7 +2215,8 @@ void OnEntitySpawnPrecache(edict_t *ent)
 	};
 	for (size_t i = 0; i < sizeof(kSounds) / sizeof(kSounds[0]); i++)
 		g_engfuncs.pfnPrecacheSound(kSounds[i]);
-	Log("gargantua assets precached for this map.");
+	Log("gargantua assets precached for this map (via %s).",
+	    where ? where : "?");
 }
 
 // Original game-DLL entry point, set by the linked glue (see header).
@@ -2226,7 +2259,7 @@ void LogDebug(const char *fmt, ...)
 void OnPluginAttach()
 {
 	EnsureInit();
-	Log("HL Advanced Bots loaded. Type 'hlab_status' in the server console.");
+	Log("HL Advanced Bots loaded (build " HLAB_BUILD_STAMP "). Type 'hlab_status' in the server console.");
 }
 
 void OnPluginDetach()
@@ -2249,7 +2282,7 @@ void OnServerActivate(int edictCount, int maxClients)
 	// The engine is still in the loading state during
 	// ServerActivate, so precaching is legal here too - the
 	// fallback window if the pfnSpawn hook never fired.
-	OnEntitySpawnPrecache(NULL);
+	OnEntitySpawnPrecache(NULL, "ServerActivate fallback");
 	ClearAllRecords();
 	g_state.edictCount = edictCount;
 	g_state.maxClients = maxClients > 0 ? maxClients : (gpGlobals ? gpGlobals->maxClients : 32);
@@ -2272,6 +2305,7 @@ void OnServerDeactivate()
 	g_state.rememberedBotCount = CountClients(true);
 	g_state.gargEnt = NULL;
 	g_state.bossAssetsPrecached = false; // re-precache next map load
+	s_precacheHookLogged = false;
 	g_state.thrownProps.Clear();
 	ClearAllRecords();
 	g_state.mapActive = false;

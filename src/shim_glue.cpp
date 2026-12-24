@@ -149,7 +149,7 @@ void shim_ClientCommand(edict_t *pEntity)
 int shim_Spawn(edict_t *pent)
 {
 	// Same precache-window trick as the Metamod glue (see dllapi).
-	OnEntitySpawnPrecache(pent);
+	OnEntitySpawnPrecache(pent, "pfnSpawn hook");
 	return g_origFuncs.pfnSpawn ? g_origFuncs.pfnSpawn(pent) : 0;
 }
 

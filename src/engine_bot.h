@@ -37,7 +37,7 @@ extern void (*pfnOrigUse)(edict_t *entUsed, edict_t *entOther);
 // Called from the game-DLL pfnSpawn hook (both glues) for every
 // entity spawn.  Precaches the gargantua's assets on the first
 // map-load spawn, the only window the engine allows precaching in.
-void OnEntitySpawnPrecache(edict_t *ent);
+void OnEntitySpawnPrecache(edict_t *ent, const char *where);
 
 // Entry points called from the metamod glue files.
 void OnPluginAttach();
