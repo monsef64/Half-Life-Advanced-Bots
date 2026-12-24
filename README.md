@@ -199,8 +199,8 @@ hlab_join_delay 1.5
 | `hlab_nav_info` | Navgraph statistics for the current map. |
 | `hlab_nav_rebuild` | Rebuild the navgraph for the current map from scratch. |
 | `hlab_reload` | Re-exec `hlab.cfg`, reload names/chat banks. |
-| `hlab_garg` | Spawn a gargantua at the map's helicopter/nuke anchor (crossfire's pad). Bots abandon each other and hunt it until it dies. |
-| `get_pos <playername\|slot>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
+| `hlab_garg` | Spawn a gargantua at the map's helicopter/nuke anchor (crossfire's pad), validated onto a real walkable floor with headroom. Bots abandon each other and hunt it until it dies. |
+| `get_pos <playername\|slot\|gargantua>` | Print a player's position: name, slot, bot/human, alive/dead state, origin `(x, y, z)`, view angles, health/armor. `get_pos gargantua` reports the boss. Name matching is case-insensitive and accepts a unique partial name; quote names containing spaces. Alias: `hlab_getpos`. |
 
 In-game, players can type `hlab_status` / `hlab_help` in their console
 for a short bot summary, and `get_pos <playername|slot>` (or just

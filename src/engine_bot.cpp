@@ -20,7 +20,7 @@ namespace hlab {
 
 // Build stamp printed at load so console logs prove which .so is
 // actually running (metamod does not reload plugins on map change).
-#define HLAB_BUILD_STAMP "2026-12-24h"
+#define HLAB_BUILD_STAMP "2026-12-24i"
 
 namespace {
 
@@ -220,6 +220,9 @@ struct EngineState {
 	float gargDiedAt;            // last death time (respawn cooldown)
 	edict_t *gargCorpse;         // dead gargantua awaiting edict reap
 	float gargCorpseRemoveAt;
+	Vec3 gargSpawnPos;           // where the live gargantua was spawned
+	float gargBornAt;            // spawn time (settle re-ground check)
+	bool gargSettled;            // settle check already done
 	EngineState()
 		: cvarsRegistered(false), cmdsRegistered(false), assetsLoaded(false),
 		  autocfgDone(false), edictCount(0), maxClients(32), navReady(false),
@@ -227,7 +230,8 @@ struct EngineState {
 		  firstBloodDone(false), mapActivatedAt(0), rememberedBotCount(0),
 		  gargEnt(NULL), nextGargCheckAt(0.0f), bossAssetsPrecached(false),
 		  gargQueued(false), gargSpawnAt(0.0f), gargRespawns(0),
-		  gargDiedAt(-1000.0f), gargCorpse(NULL), gargCorpseRemoveAt(0.0f)
+		  gargDiedAt(-1000.0f), gargCorpse(NULL), gargCorpseRemoveAt(0.0f),
+		  gargSpawnPos(), gargBornAt(0.0f), gargSettled(true)
 	{
 		gameDir[0] = 0;
 		strncpy(addonDir, "addons/hlab", sizeof(addonDir) - 1);
@@ -1656,6 +1660,25 @@ void CmdKillBots()
 	Log("hlab_killbots: kicked %d bot(s).", n);
 }
 
+bool ArgIsGargantua(const char *arg)
+{
+	return StrEqualCI(arg, "gargantua") || StrEqualCI(arg, "garg") ||
+	       StrEqualCI(arg, "boss");
+}
+
+bool FormatGargPos(char *buf, int bufSize)
+{
+	if (!GargantuaAlive() || !g_state.gargEnt) return false;
+	edict_t *g = g_state.gargEnt;
+	Format(buf, bufSize,
+		"\"gargantua\" slot %d [monster, %s] origin (%.1f, %.1f, %.1f) angles (%.1f, %.1f, %.1f) health %.0f",
+		EntIndex(g), g->v.health > 0.0f ? "alive" : "dead",
+		g->v.origin[0], g->v.origin[1], g->v.origin[2],
+		g->v.v_angle[0], g->v.v_angle[1], g->v.v_angle[2],
+		g->v.health);
+	return true;
+}
+
 void CmdGetPos()
 {
 	char arg[64];
@@ -1663,7 +1686,15 @@ void CmdGetPos()
 	if (g_engfuncs.pfnCmd_Argc() > 1)
 		StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
 	if (!arg[0]) {
-		Log("get_pos: usage: get_pos <playername|slot>  (quote names with spaces)");
+		Log("get_pos: usage: get_pos <playername|slot|gargantua>  (quote names with spaces)");
+		return;
+	}
+	if (ArgIsGargantua(arg)) {
+		char buf[384];
+		if (FormatGargPos(buf, (int)sizeof(buf)))
+			Log("get_pos: %s", buf);
+		else
+			Log("get_pos: no gargantua is up.");
 		return;
 	}
 	int index = 0;
@@ -1897,7 +1928,7 @@ edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 	}
 	g->v.health = 900.0f;
 	g->v.max_health = 900.0f;
-	Log("hlab_garg: spawned '%s' modelindex=%d at (%.0f,%.0f,%.0f)",
+	Log("hlab_garg: spawned '%s' modelindex=%d at (%.1f, %.1f, %.1f)",
 	    Sz(g->v.classname), g->v.modelindex,
 	    g->v.origin[0], g->v.origin[1], g->v.origin[2]);
 	// Snap to the requested spot in case Spawn repositioned it.
@@ -1906,98 +1937,34 @@ edict_t *SpawnGargantuaAt(const Vec3 &pos, float yaw)
 	return g;
 }
 
-// Helicopter/nuke anchor.  Priority: apache/heli/nuke entities
-// (SP-style maps), then env_explosion spots (crossfire's
-// airstrike area), then the mortar func_tanks overlooking the
-// helipad, then the player-spawn centroid.  The caller
-// ground-snaps the result onto a surface.
-bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw, char *desc, int descLen)
+// ---- gargantua placement ---------------------------------------
+// Candidate anchors (heli/apache/nuke entities, env_explosion spots,
+// mortar func_tanks, player spawns, living players) are collected,
+// each is ground-validated, scored, and the best floor wins: a real
+// surface within a sane drop, headroom for the 214-unit tall
+// collision box, and - when the navgraph is ready - near a walkable
+// nav node (whose exact floor position is then used).  This stops
+// the boss spawning embedded in a brush (invisible/stuck) or
+// floating over the wrong level.
+
+bool PointBlockedAt(const Vec3 &p)
 {
-	if (desc && descLen > 0) desc[0] = 0;
-	outPos = Vec3(0, 0, 0);
-	outYaw = 0.0f;
-	int total = g_engfuncs.pfnNumberOfEntities ? g_engfuncs.pfnNumberOfEntities()
-	                                           : g_state.edictCount;
-	if (total <= 0 || !g_engfuncs.pfnPEntityOfEntIndex) return false;
-	bool haveExplosion = false;
-	Vec3 explosionPos(0, 0, 0);
-	char explosionDesc[64];
-	explosionDesc[0] = 0;
-	bool haveTank = false;
-	Vec3 tankPos(0, 0, 0);
-	Vec3 spawnSum(0, 0, 0);
-	int spawnCount = 0;
-	for (int i = 1; i <= total; i++) {
-		edict_t *e = g_engfuncs.pfnPEntityOfEntIndex(i);
-		if (!e || e->free) continue;
-		const char *cn = Sz(e->v.classname);
-		const char *tn = Sz(e->v.targetname);
-		if (StrContainsCI(cn, "apache") || StrContainsCI(cn, "heli") ||
-		    StrContainsCI(tn, "heli") || StrContainsCI(cn, "nuke") ||
-		    StrContainsCI(tn, "nuke")) {
-			outPos = ToVec(e->v.origin);
-			outYaw = e->v.angles[1];
-			if (desc) snprintf(desc, descLen, "%s '%s'", cn, tn);
-			return true;
-		}
-		if (!haveExplosion && StrContainsCI(cn, "env_explosion")) {
-			explosionPos = ToVec(e->v.origin);
-			haveExplosion = true;
-			snprintf(explosionDesc, sizeof(explosionDesc),
-			         "env_explosion '%s'", tn);
-		}
-		if (!haveTank && StrContainsCI(cn, "func_tank")) {
-			tankPos = ToVec(e->v.origin);
-			haveTank = true;
-		}
-		if (StrContainsCI(cn, "info_player_start") ||
-		    StrContainsCI(cn, "info_player_deathmatch") ||
-		    StrContainsCI(cn, "info_player_teamplay")) {
-			Vec3 p = ToVec(e->v.origin);
-			spawnSum.x += p.x; spawnSum.y += p.y; spawnSum.z += p.z;
-			spawnCount++;
-		}
-	}
-	Vec3 centroid = spawnCount > 0 ? spawnSum * (1.0f / (float)spawnCount)
-	                               : Vec3(0, 0, 0);
-	if (haveExplosion) {
-		outPos = explosionPos;
-		Vec3 d = centroid - outPos;
-		outYaw = atan2f(d.y, d.x) * 57.29578f;
-		if (desc) snprintf(desc, descLen, "%s", explosionDesc);
-		return true;
-	}
-	if (haveTank) {
-		outPos = tankPos;
-		Vec3 d = centroid - outPos;
-		outYaw = atan2f(d.y, d.x) * 57.29578f;
-		if (desc) snprintf(desc, descLen, "func_tank (mortar)");
-		return true;
-	}
-	if (spawnCount > 0) {
-		outPos = centroid;
-		outYaw = 0.0f;
-		if (desc) snprintf(desc, descLen, "player-spawn centroid");
-		return true;
-	}
-	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
-		edict_t *e = ClientEnt(i);
-		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
-		outPos = ToVec(e->v.origin);
-		outPos.z += 36.0f;
-		if (desc) snprintf(desc, descLen, "first living player");
-		return true;
-	}
-	return false;
+	if (!g_engfuncs.pfnPointContents) return false;
+	float a[3];
+	ToArr(p, a);
+	int c = g_engfuncs.pfnPointContents(a);
+	return c == CONTENTS_SOLID || c == CONTENTS_SKY;
 }
 
-// Lift a spawn point out of solid brush and drop it onto the
-// nearest surface below - anchors often sit inside architecture
-// (bunker interiors, tower tops), where a spawned monster would
-// otherwise be stuck invisible inside the world.
-Vec3 GroundSnapPos(const Vec3 &pos)
+// Validate + snap an anchor onto a floor.  False when no trustworthy
+// floor exists near the anchor (no hit, surface too far below, or
+// no headroom for a 214-tall monster).
+bool TryGroundPos(const Vec3 &pos, Vec3 &outGround)
 {
-	if (!g_engfuncs.pfnTraceLine) return pos;
+	if (!g_engfuncs.pfnTraceLine) {
+		outGround = pos;
+		return !PointBlockedAt(pos + Vec3(0, 0, 110));
+	}
 	Vec3 top = pos;
 	top.z += 400.0f;
 	// Escape solid brush upward if the start point is buried.
@@ -2011,20 +1978,153 @@ Vec3 GroundSnapPos(const Vec3 &pos)
 		}
 	}
 	Vec3 bot = pos;
-	bot.z -= 1200.0f;
+	bot.z -= 1024.0f;
 	float a[3], b[3];
 	ToArr(top, a);
 	ToArr(bot, b);
 	TraceResult tr;
 	memset(&tr, 0, sizeof(tr));
 	g_engfuncs.pfnTraceLine(a, b, TRUE, NULL, &tr);
-	if (tr.fStartSolid) return pos;
-	if (tr.flFraction < 1.0f) {
-		Vec3 hit = ToVec(tr.vecEndPos);
-		hit.z += 2.0f;
-		return hit;
+	if (tr.fStartSolid || tr.flFraction >= 1.0f) return false;
+	Vec3 hit = ToVec(tr.vecEndPos);
+	if (pos.z - hit.z > 1024.0f) return false; // floor far below anchor: wrong level
+	hit.z += 2.0f;
+	// Headroom for the gargantua box (214 tall) + not embedded.
+	if (PointBlockedAt(hit + Vec3(0, 0, 108))) return false;
+	if (PointBlockedAt(hit + Vec3(0, 0, 213))) return false;
+	outGround = hit;
+	return true;
+}
+
+struct GargCandidate {
+	Vec3 pos;
+	float yaw;
+	int rank; // 0 heli < 1 explosion < 2 tank < 3 spawn centroid < 4 spawn < 5 player
+	char desc[72];
+	GargCandidate() : yaw(0.0f), rank(9) { desc[0] = 0; }
+};
+
+bool FindGargantuaAnchor(Vec3 &outPos, float &outYaw, char *desc, int descLen)
+{
+	if (desc && descLen > 0) desc[0] = 0;
+	outPos = Vec3(0, 0, 0);
+	outYaw = 0.0f;
+	int total = g_engfuncs.pfnNumberOfEntities ? g_engfuncs.pfnNumberOfEntities()
+	                                           : g_state.edictCount;
+	if (total <= 0 || !g_engfuncs.pfnPEntityOfEntIndex) return false;
+	GargCandidate cands[160];
+	int candCount = 0;
+	Vec3 spawnSum(0, 0, 0);
+	int spawnCount = 0;
+	for (int i = 1; i <= total; i++) {
+		edict_t *e = g_engfuncs.pfnPEntityOfEntIndex(i);
+		if (!e || e->free) continue;
+		const char *cn = Sz(e->v.classname);
+		const char *tn = Sz(e->v.targetname);
+		bool isSpawn = StrContainsCI(cn, "info_player_start") ||
+		               StrContainsCI(cn, "info_player_deathmatch") ||
+		               StrContainsCI(cn, "info_player_teamplay");
+		if (isSpawn) {
+			Vec3 p = ToVec(e->v.origin);
+			spawnSum.x += p.x; spawnSum.y += p.y; spawnSum.z += p.z;
+			spawnCount++;
+		}
+		if (candCount >= 160) continue;
+		GargCandidate &c = cands[candCount];
+		if (StrContainsCI(cn, "apache") || StrContainsCI(cn, "heli") ||
+		    StrContainsCI(tn, "heli") || StrContainsCI(cn, "nuke") ||
+		    StrContainsCI(tn, "nuke")) {
+			c.pos = ToVec(e->v.origin);
+			c.yaw = e->v.angles[1];
+			c.rank = 0;
+			if (desc) snprintf(c.desc, sizeof(c.desc), "%s '%s'", cn, tn);
+			else snprintf(c.desc, sizeof(c.desc), "%s", cn);
+			candCount++;
+		} else if (StrContainsCI(cn, "env_explosion")) {
+			c.pos = ToVec(e->v.origin);
+			c.rank = 1;
+			snprintf(c.desc, sizeof(c.desc), "env_explosion '%s'", tn);
+			candCount++;
+		} else if (StrContainsCI(cn, "func_tank")) {
+			c.pos = ToVec(e->v.origin);
+			c.rank = 2;
+			snprintf(c.desc, sizeof(c.desc), "func_tank '%s'", tn);
+			candCount++;
+		} else if (isSpawn) {
+			c.pos = ToVec(e->v.origin);
+			c.rank = 4;
+			snprintf(c.desc, sizeof(c.desc), "player spawn");
+			candCount++;
+		}
 	}
-	return pos;
+	Vec3 centroid = spawnCount > 0 ? spawnSum * (1.0f / (float)spawnCount)
+	                               : Vec3(0, 0, 0);
+	if (spawnCount > 0 && candCount < 160) {
+		GargCandidate &c = cands[candCount++];
+		c.pos = centroid;
+		c.rank = 3;
+		snprintf(c.desc, sizeof(c.desc), "player-spawn centroid");
+	}
+	for (int i = 1; i <= g_state.maxClients && i < 64 && candCount < 160; i++) {
+		edict_t *e = ClientEnt(i);
+		if (!GlobalIsClient(e, i) || !ClientAlive(&e->v)) continue;
+		GargCandidate &c = cands[candCount++];
+		c.pos = ToVec(e->v.origin);
+		c.rank = 5;
+		char nm[64];
+		ClientName(e, nm, (int)sizeof(nm));
+		snprintf(c.desc, sizeof(c.desc), "living player '%s'", nm[0] ? nm : "?");
+	}
+	if (candCount == 0) return false;
+
+	bool navReady = g_state.navReady && !g_state.graph.Empty();
+	bool haveBest = false;
+	float bestScore = 1e18f;
+	Vec3 bestPos(0, 0, 0);
+	float bestYaw = 0.0f;
+	char bestDesc[128];
+	bestDesc[0] = 0;
+	for (int k = 0; k < candCount; k++) {
+		GargCandidate &c = cands[k];
+		if (c.rank != 0) {
+			Vec3 d = centroid - c.pos;
+			if (LengthSquared(d) > 1.0f)
+				c.yaw = atan2f(d.y, d.x) * 57.29578f;
+		}
+		Vec3 snapped;
+		if (!TryGroundPos(c.pos, snapped)) continue;
+		float drop = c.pos.z - snapped.z;
+		if (drop < 0.0f) drop = 0.0f;
+		float score;
+		Vec3 finalPos = snapped;
+		if (navReady) {
+			int node = g_state.graph.NearestNode(snapped, 768.0f);
+			if (node >= 0) {
+				float nd = Distance(snapped, g_state.graph.Node(node).pos);
+				score = nd + (float)c.rank * 150.0f + drop * 0.05f;
+				if (nd <= 256.0f)
+					finalPos = g_state.graph.Node(node).pos; // exact walkable floor
+			} else {
+				score = 100000.0f + (float)c.rank * 150.0f + drop * 0.05f;
+			}
+		} else {
+			score = (float)c.rank * 150.0f + drop * 0.25f +
+			        Distance(snapped, centroid) * 0.02f;
+		}
+		if (!haveBest || score < bestScore) {
+			haveBest = true;
+			bestScore = score;
+			bestPos = finalPos;
+			bestYaw = c.yaw;
+			snprintf(bestDesc, sizeof(bestDesc), "%s at (%.1f, %.1f, %.1f)",
+			         c.desc, c.pos.x, c.pos.y, c.pos.z);
+		}
+	}
+	if (!haveBest) return false;
+	outPos = bestPos;
+	outYaw = bestYaw;
+	if (desc) snprintf(desc, descLen, "%s (score %.0f)", bestDesc, bestScore);
+	return true;
 }
 
 bool SpawnGargantuaEvent()
@@ -2032,16 +2132,16 @@ bool SpawnGargantuaEvent()
 	if (GargantuaAlive()) return true;
 	Vec3 pos;
 	float yaw = 0.0f;
-	char desc[96];
+	char desc[160];
 	desc[0] = 0;
 	if (!FindGargantuaAnchor(pos, yaw, desc, (int)sizeof(desc))) {
-		Log("hlab_garg: no spawn anchor found on this map.");
+		Log("hlab_garg: no validated spawn floor found on this map "
+		    "(every anchor failed ground/headroom checks).");
 		return false;
 	}
-	Vec3 snapped = GroundSnapPos(pos);
-	Log("hlab_garg: anchor %s at (%.0f,%.0f,%.0f) -> spawn at (%.0f,%.0f,%.0f)",
-	    desc, pos.x, pos.y, pos.z, snapped.x, snapped.y, snapped.z);
-	edict_t *g = SpawnGargantuaAt(snapped, yaw);
+	Log("hlab_garg: anchor %s -> spawn at (%.1f, %.1f, %.1f)",
+	    desc, pos.x, pos.y, pos.z);
+	edict_t *g = SpawnGargantuaAt(pos, yaw);
 	if (!g) {
 		Log("hlab_garg: monster_gargantua spawn failed (see earlier lines).");
 		return false;
@@ -2049,6 +2149,9 @@ bool SpawnGargantuaEvent()
 	g_state.gargEnt = g;
 	g_state.gargQueued = false;
 	g_state.nextGargCheckAt = 0.0f;
+	g_state.gargSpawnPos = pos;
+	g_state.gargBornAt = gpGlobals ? gpGlobals->time : 0.0f;
+	g_state.gargSettled = false;
 	Log("A GARGANTUA has appeared at the helicopter pad! Everyone get it!");
 	return true;
 }
@@ -2080,6 +2183,30 @@ void UpdateGargantua(float now)
 		if (!g_state.gargCorpse->free && g_engfuncs.pfnRemoveEntity)
 			g_engfuncs.pfnRemoveEntity(g_state.gargCorpse);
 		g_state.gargCorpse = NULL;
+	}
+	// Settle check shortly after spawn: if he ended up embedded in
+	// brush or fell a long way through the placement point, put him
+	// on the validated floor under his current position.
+	if (g && !g_state.gargSettled && now >= g_state.gargBornAt + 0.75f) {
+		g_state.gargSettled = true;
+		Vec3 cur = ToVec(g->v.origin);
+		float fell = g_state.gargSpawnPos.z - cur.z;
+		bool trapped = PointBlockedAt(cur + Vec3(0, 0, 108));
+		if (trapped || fell > 160.0f) {
+			Vec3 fix;
+			if (TryGroundPos(cur, fix)) {
+				float o[3];
+				ToArr(fix, o);
+				if (g_engfuncs.pfnSetOrigin) g_engfuncs.pfnSetOrigin(g, o);
+				else memcpy(g->v.origin, o, sizeof(o));
+				Log("hlab_garg: re-grounded gargantua from (%.1f, %.1f, %.1f) to (%.1f, %.1f, %.1f)%s",
+				    cur.x, cur.y, cur.z, fix.x, fix.y, fix.z,
+				    trapped ? " (was embedded in brush)" : " (had fallen through)");
+			} else {
+				Log("hlab_garg: WARNING settle check: gargantua at (%.1f, %.1f, %.1f), fell %.0f, trapped=%d, no floor found",
+				    cur.x, cur.y, cur.z, fell, trapped ? 1 : 0);
+			}
+		}
 	}
 	if (!g) {
 		// Queued spawn from an earlier request that found the
@@ -2437,6 +2564,7 @@ void OnServerActivate(int edictCount, int maxClients)
 	g_state.nextGargCheckAt = 0.0f;
 	g_state.gargRespawns = 0;
 	g_state.gargCorpse = NULL;
+	g_state.gargSettled = true;
 	g_state.thrownProps.Clear();
 	g_state.lastChatAt = -100.0f;
 	ReadCvars();
@@ -2511,6 +2639,16 @@ bool OnClientCommand(edict_t *ent)
 		arg[0] = 0;
 		if (g_engfuncs.pfnCmd_Argc && g_engfuncs.pfnCmd_Argc() > 1)
 			StrCopy(arg, (int)sizeof(arg), g_engfuncs.pfnCmd_Argv(1));
+		if (arg[0] && ArgIsGargantua(arg)) {
+			char pbuf[384];
+			char full[512];
+			if (FormatGargPos(pbuf, (int)sizeof(pbuf)))
+				Format(full, (int)sizeof(full), "HLAB get_pos: %s\n", pbuf);
+			else
+				Format(full, (int)sizeof(full), "HLAB get_pos: no gargantua is up.\n");
+			g_engfuncs.pfnClientPrintf(ent, print_console, full);
+			return true;
+		}
 		edict_t *target = ent;
 		int idx = EntIndex(ent);
 		if (arg[0]) {
