@@ -658,12 +658,32 @@ void CopyNameFromClient(BotRecord &rec)
 		StrCopy(rec.name, (int)sizeof(rec.name), buf);
 }
 
+int CurrentMaxClients()
+{
+	if (gpGlobals && gpGlobals->maxClients > 0) return gpGlobals->maxClients;
+	return g_state.maxClients > 0 ? g_state.maxClients : 32;
+}
+
+// A slot counts as occupied from the moment a client (human or fake)
+// starts connecting, not only once its classname becomes "player".
+// Counting only spawned players undercounts connecting clients and
+// lets the manager overfill the server (bots "joining" when full).
+bool SlotOccupied(edict_t *ent, int index)
+{
+	if (!ent || ent->free) return false;
+	if (index < 1 || index > CurrentMaxClients()) return false;
+	const char *cn = Sz(ent->v.classname);
+	if (StrEqual(cn, "player")) return true;
+	const char *nn = Sz(ent->v.netname);
+	return nn && nn[0];
+}
+
 int CountClients(bool bots)
 {
 	int n = 0;
-	for (int i = 1; i <= g_state.maxClients && i < 64; i++) {
+	for (int i = 1; i <= CurrentMaxClients() && i < 64; i++) {
 		edict_t *e = ClientEnt(i);
-		if (!GlobalIsClient(e, i)) continue;
+		if (!SlotOccupied(e, i)) continue;
 		bool isBot = g_bots[i] != NULL;
 		if (isBot == bots) n++;
 	}
@@ -739,7 +759,7 @@ bool PickUnusedName(char *out, int size)
 		bool used = false;
 		for (int i = 1; i <= g_state.maxClients && i < 64 && !used; i++) {
 			edict_t *e = ClientEnt(i);
-			if (!GlobalIsClient(e, i)) continue;
+			if (!SlotOccupied(e, i)) continue;
 			char existing[64];
 			ClientName(e, existing, (int)sizeof(existing));
 			if (StrEqualCI(existing, cand)) used = true;
@@ -761,16 +781,17 @@ bool AddBot(float skillOverride)
 		Log("CreateFakeClient is not available in this engine build.");
 		return false;
 	}
+	int cap = CurrentMaxClients();
 	int present = CountClients(false) + CountClients(true);
-	if (present >= g_state.maxClients) {
-		LogDebug("AddBot: server is full (%d/%d).", present, g_state.maxClients);
+	if (present >= cap) {
+		LogDebug("AddBot: server is full (%d/%d).", present, cap);
 		return false;
 	}
 	char name[32];
 	PickUnusedName(name, (int)sizeof(name));
 	edict_t *ent = g_engfuncs.pfnCreateFakeClient(name);
 	if (!ent) {
-		Log("CreateFakeClient(\"%s\") failed (no free slot?).", name);
+		LogDebug("CreateFakeClient(\"%s\") failed (no free slot?).", name);
 		return false;
 	}
 	int index = EntIndex(ent);
@@ -1259,6 +1280,7 @@ void ManagerTick(float now)
 		wantBots = bots;
 	wantBots = ClampInt(wantBots, 0, cfg.maxBots);
 	if (wantBots < cfg.minBots) wantBots = cfg.minBots;
+	g_state.maxClients = CurrentMaxClients();
 	int slotCap = g_state.maxClients - cfg.reserve - humans;
 	if (wantBots > slotCap) wantBots = slotCap < 0 ? 0 : slotCap;
 
@@ -1613,6 +1635,7 @@ void OnPlayerPreThink(edict_t *ent)
 	if (index < 1 || index >= 64) return;
 	BotRecord *rec = g_bots[index];
 	if (!rec || !rec->brain || rec->ent != ent) return;
+	if (!rec->putInServer) rec->putInServer = true; // PreThink implies spawned
 	if (!g_engfuncs.pfnRunPlayerMove) return;
 
 	BotSense sense;
@@ -1658,6 +1681,21 @@ void OnStartFrame()
 	if (now >= g_state.nextManagerAt) {
 		g_state.nextManagerAt = now + 0.5f;
 		ManagerTick(now);
+	}
+
+	// Kickstart fake clients still finishing their connection: the
+	// engine only calls PlayerPreThink (and thus our bot think) once
+	// a client is spawned, and the transition to spawned needs a
+	// first usercmd - a chicken-and-egg deadlock for fresh bots.
+	// Feed not-yet-in-game bots a no-op usercmd each frame until
+	// ClientPutInServer fires (the same trick PODBot uses).
+	if (g_engfuncs.pfnRunPlayerMove) {
+		float zeroAngles[3] = { 0.0f, 0.0f, 0.0f };
+		for (int i = 1; i < 64; i++) {
+			BotRecord *rec = g_bots[i];
+			if (!rec || rec->putInServer || !rec->ent || rec->ent->free) continue;
+			g_engfuncs.pfnRunPlayerMove(rec->ent, zeroAngles, 0.0f, 0.0f, 0.0f, 0, 0, 10);
+		}
 	}
 }
 
